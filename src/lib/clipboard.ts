@@ -1,6 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import {
   readText as nativeReadText,
+  writeHtml as nativeWriteHtml,
   writeText as nativeWriteText,
 } from "@tauri-apps/plugin-clipboard-manager";
 
@@ -53,6 +54,36 @@ export async function writeClipboard(text: string): Promise<void> {
   if (!execCommandCopy(text)) {
     throw new Error("当前环境不允许写入剪贴板");
   }
+}
+
+/// Writes a rich HTML table plus a plain-text fallback. Some targets (Excel,
+/// Numbers, rich editors) use text/html; others read the fallback source.
+export async function writeClipboardHtml(
+  html: string,
+  text: string,
+): Promise<void> {
+  if (isTauri()) {
+    try {
+      await nativeWriteHtml(html, text);
+      return;
+    } catch {
+      // Fall through to plain text when the native HTML write is unavailable.
+    }
+  }
+  if (navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html": new Blob([html], { type: "text/html" }),
+          "text/plain": new Blob([text], { type: "text/plain" }),
+        }),
+      ]);
+      return;
+    } catch {
+      // Fall through to the plain-text helper.
+    }
+  }
+  await writeClipboard(text);
 }
 
 export async function readClipboard(): Promise<string> {

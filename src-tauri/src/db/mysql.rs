@@ -1203,6 +1203,58 @@ impl DatabaseDriver for MySqlDriver {
         Ok(result.rows_affected())
     }
 
+    async fn read_cell_hex(
+        &self,
+        table: &str,
+        column: &str,
+        _data_type: &str,
+        keys: &[ColumnValue],
+        offset: u64,
+        length: u64,
+    ) -> Result<String, String> {
+        if keys.is_empty() {
+            return Err("读取原始字节需要主键条件".to_string());
+        }
+        let database = self.current_database().await;
+        let table_ref = qualified_identifier(&database, table);
+        let where_clause = keys
+            .iter()
+            .map(|key| {
+                if key.value.is_null() {
+                    format!("{} IS NULL", quote_identifier(&key.column))
+                } else {
+                    format!("{} = ?", quote_identifier(&key.column))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!(
+            "SELECT HEX(SUBSTRING(CAST({} AS BINARY), ?, ?)) FROM {table_ref} WHERE {where_clause} LIMIT 1",
+            quote_identifier(column)
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        let position = i64::try_from(offset.saturating_add(1)).unwrap_or(i64::MAX);
+        let take = i64::try_from(length).unwrap_or(i64::MAX);
+        query = query.bind(position).bind(take);
+        for key in keys {
+            if !key.value.is_null() {
+                query = bind_json_mysql(query, &key.value);
+            }
+        }
+        let row = query
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
+        let Some(row) = row else {
+            return Err("找不到匹配的行".to_string());
+        };
+        let hex: Option<String> = row
+            .try_get(0)
+            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
+        hex.filter(|value| !value.is_empty())
+            .ok_or_else(|| "该字段为 NULL 或没有可读取的字节".to_string())
+    }
+
     async fn object_ddl(&self, kind: &str, name: &str) -> Result<String, String> {
         let database = self.current_database().await;
         let qualified = qualified_identifier(&database, name);

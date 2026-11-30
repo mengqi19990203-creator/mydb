@@ -77,6 +77,7 @@ const commandError = ref("");
 const commandRunning = ref(false);
 const commandElapsed = ref(0);
 const aiOpen = ref(false);
+const aiInitialMode = ref<"fix" | undefined>(undefined);
 const aiCommand = ref("");
 const toast = ref("");
 const ttlInput = ref("60");
@@ -111,7 +112,18 @@ const redisAiContext = computed(() =>
     .join("\n"),
 );
 
+const aiSessionKey = computed(
+  () => `redis:${props.connectionId}:${databaseLabel.value}`,
+);
+
 function openRedisAi() {
+  aiInitialMode.value = undefined;
+  aiCommand.value = command.value;
+  aiOpen.value = true;
+}
+
+function diagnoseRedisAi() {
+  aiInitialMode.value = "fix";
   aiCommand.value = command.value;
   aiOpen.value = true;
 }
@@ -1170,6 +1182,7 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="commandError" class="redis-error redis-command-error">
           {{ commandError }}
+          <button class="link-button" @click="diagnoseRedisAi">AI 诊断</button>
         </p>
         <pre
           v-else
@@ -1224,8 +1237,10 @@ onBeforeUnmount(() => {
       :database="databaseLabel"
       :schema="null"
       :schema-context="redisAiContext"
+      :session-key="aiSessionKey"
       language="redis"
       :error="commandError"
+      :initial-mode="aiInitialMode"
       @close="aiOpen = false"
       @insert="applyRedisAi"
       @replace="applyRedisAi"

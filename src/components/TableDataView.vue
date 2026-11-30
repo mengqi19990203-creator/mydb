@@ -15,6 +15,7 @@ import ChangePreviewDialog from "./ChangePreviewDialog.vue";
 import CellValueDialog from "./CellValueDialog.vue";
 import ColumnFormatDialog from "./ColumnFormatDialog.vue";
 import ColumnVisibilityPanel from "./ColumnVisibilityPanel.vue";
+import CopyExtractorDialog from "./CopyExtractorDialog.vue";
 import FilterBuilderDialog from "./FilterBuilderDialog.vue";
 import GridFindBar from "./GridFindBar.vue";
 import Icon from "./Icon.vue";
@@ -41,7 +42,21 @@ import {
   type ColumnFormatRule,
 } from "../lib/column-format";
 import * as api from "../lib/api";
-import { writeClipboard } from "../lib/clipboard";
+import {
+  writeClipboard,
+  writeClipboardHtml,
+} from "../lib/clipboard";
+import {
+  buildCopyResult,
+  copyExtractorLabel,
+  loadCopyExtractorSettings,
+  resolveCopyExtractor,
+  type CopyExtractorId,
+  type CopyExtractorSettings,
+  type CopyInput,
+  type CopyPreference,
+  type CopyResult,
+} from "../lib/copy-extractor";
 import {
   autoHiddenKeys as computeAutoHiddenKeys,
   findEmptyColumnKeys,
@@ -196,6 +211,25 @@ const appliedFilter = ref("");
 const columnWidths = reactive<Record<string, number>>({});
 const cellMenu = ref<CellMenu | null>(null);
 const copyAsOpen = ref(false);
+const copySettings = ref<CopyExtractorSettings>(
+  loadCopyExtractorSettings(),
+);
+const copyDialog = ref<{
+  mode: "configure" | "advanced";
+  input: CopyInput;
+  initialExtractor?: CopyPreference;
+} | null>(null);
+const copyMenuFormats: CopyExtractorId[] = [
+  "tsv-with-headers",
+  "csv-with-headers",
+  "pipe-separated",
+  "dsv",
+  "markdown",
+  "html",
+  "pretty",
+  "sql-select",
+  "sql-deletes-inserts",
+];
 const importRequest = ref<{ path: string } | null>(null);
 const importHasHeader = ref(true);
 const updates = ref<Record<number, Record<string, unknown>>>({});
@@ -1807,6 +1841,35 @@ const viewerType = computed(() => {
   return columns.value[viewer.colIndex]?.dataType ?? "";
 });
 
+/// Raw-byte reads use the original database row and its primary key, not a
+/// pending draft or an inserted row that does not exist yet.
+const valueSource = computed(() => {
+  const viewer = valueViewer.value;
+  if (!viewer) return null;
+  const displayed = displayRows.value[viewer.rowIndex];
+  const original =
+    displayed?.origin !== null && displayed?.origin !== undefined
+      ? rows.value[displayed.origin]
+      : null;
+  const column = columns.value[viewer.colIndex];
+  if (!original || !column) return null;
+  const keys = columns.value
+    .map((item, index) => ({ item, index }))
+    .filter((entry) => entry.item.primaryKey)
+    .map((entry) => ({
+      column: entry.item.name,
+      value: original[entry.index] ?? null,
+    }));
+  if (!keys.length) return null;
+  return {
+    connectionId: props.connectionId,
+    table: props.table,
+    column: column.name,
+    dataType: column.dataType,
+    keys,
+  };
+});
+
 const viewerRowLabel = computed(() => {
   const viewer = valueViewer.value;
   if (!viewer) return "";
@@ -1934,6 +1997,100 @@ async function copyAs(kind: "insert" | "update" | "json") {
   } catch (reason) {
     error.value = `复制失败: ${reason}`;
   }
+}
+
+/// Builds a copy-extractor snapshot from the current page. A row index
+/// restricts the copy to that context-menu row; otherwise checked rows are
+/// used, falling back to the whole current page.
+function copyInputFromTable(rowIndex?: number): CopyInput | null {
+  const visible = visibleColumns.value;
+  const indexes = visibleIndices.value;
+  if (!visible.length || !indexes.length) return null;
+  let source: DisplayRow[] = [];
+  if (rowIndex !== undefined) {
+    const row = displayRows.value[rowIndex];
+    if (row) source = [row];
+  } else if (selectedRows.value.size) {
+    source = [...selectedRows.value]
+      .sort((left, right) => left - right)
+      .map((index) => displayRows.value[index])
+      .filter((row): row is DisplayRow => Boolean(row));
+  } else {
+    source = displayRows.value;
+  }
+  if (!source.length) return null;
+  return {
+    extractor: "raw",
+    driver: driverKind.value,
+    columns: visible.map((column) => ({
+      name: column.name,
+      dataType: column.dataType,
+      primaryKey: column.primaryKey,
+      autoIncrement: column.autoIncrement,
+    })),
+    rows: source.map((row) =>
+      indexes.map((index) => row.values[index] ?? null),
+    ),
+    table: props.table,
+    database: props.database ?? null,
+    schema: props.schema ?? null,
+    selectionKind: "rows",
+    options: copySettings.value.options,
+  };
+}
+
+async function writeCopyResult(result: CopyResult, label: string) {
+  if (result.html) {
+    await writeClipboardHtml(result.html, result.text);
+  } else {
+    await writeClipboard(result.text);
+  }
+  showMessage(`已复制 ${result.rowCount} 行 · ${label}`);
+}
+
+async function copyWithFormat(preference: CopyPreference) {
+  const input = copyInputFromTable(cellMenu.value?.rowIndex);
+  if (!input) {
+    showMessage("当前没有可复制的数据");
+    return;
+  }
+  closeCellMenu();
+  try {
+    const extractor = resolveCopyExtractor(preference, input);
+    const result = buildCopyResult({ ...input, extractor });
+    await writeCopyResult(result, copyExtractorLabel(extractor));
+  } catch (reason) {
+    error.value = `复制失败: ${reason}`;
+  }
+}
+
+function openCopyDialog(mode: "configure" | "advanced") {
+  const input = copyInputFromTable();
+  if (!input) {
+    showMessage("当前没有可复制的数据");
+    closeCellMenu();
+    return;
+  }
+  copyDialog.value = {
+    mode,
+    input,
+    initialExtractor: copySettings.value.preference,
+  };
+  closeCellMenu();
+}
+
+async function handleCopyFromDialog(result: CopyResult) {
+  try {
+    await writeCopyResult(result, "高级复制");
+  } catch (reason) {
+    error.value = `复制失败: ${reason}`;
+  }
+  copyDialog.value = null;
+}
+
+function handleCopySettingsSaved() {
+  copySettings.value = loadCopyExtractorSettings();
+  showMessage("复制默认格式已保存");
 }
 
 function filterByValue() {
@@ -3460,6 +3617,13 @@ defineExpose({
       <button class="button ghost compact" @click="copySelectedRows('json')">
         复制 JSON
       </button>
+      <button
+        class="button ghost compact"
+        title="按格式复制选中行（CSV / Markdown / HTML / SQL 等）"
+        @click="openCopyDialog('advanced')"
+      >
+        复制为…
+      </button>
       <button class="button ghost compact" @click="cloneSelectedRows" :disabled="readOnly">
         克隆为新行
       </button>
@@ -4189,7 +4353,7 @@ defineExpose({
         </button>
         <div
           v-if="copyAsOpen"
-          class="context-menu context-submenu"
+          class="context-menu context-submenu copy-format-submenu"
           :class="{ 'context-submenu-left': copyAsLeft }"
           role="menu"
         >
@@ -4214,6 +4378,31 @@ defineExpose({
             @click="copyAs('json')"
           >
             JSON
+          </button>
+          <div class="context-separator"></div>
+          <button
+            v-for="id in copyMenuFormats"
+            :key="id"
+            class="context-menu-item"
+            :disabled="loading || saving"
+            @click="copyWithFormat(id)"
+          >
+            {{ copyExtractorLabel(id) }}
+          </button>
+          <div class="context-separator"></div>
+          <button
+            class="context-menu-item"
+            :disabled="loading || saving"
+            @click="openCopyDialog('advanced')"
+          >
+            高级复制…
+          </button>
+          <button
+            class="context-menu-item"
+            :disabled="loading || saving"
+            @click="openCopyDialog('configure')"
+          >
+            配置数据提取器…
           </button>
         </div>
       </div>
@@ -4308,7 +4497,18 @@ defineExpose({
       :row-label="viewerRowLabel"
       :data-type="viewerType"
       :value="viewerValue"
+      :source="valueSource"
       @close="closeValueViewer"
+    />
+
+    <CopyExtractorDialog
+      :open="Boolean(copyDialog)"
+      :mode="copyDialog?.mode ?? 'advanced'"
+      :input="copyDialog?.input ?? null"
+      :initial-extractor="copyDialog?.initialExtractor"
+      @close="copyDialog = null"
+      @copy="handleCopyFromDialog"
+      @saved="handleCopySettingsSaved"
     />
   </section>
 </template>

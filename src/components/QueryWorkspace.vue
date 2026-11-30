@@ -91,6 +91,9 @@ const emit = defineEmits<{
   "open-parameters": [];
   "open-datasets": [];
   "open-ai": [];
+  "interpret-ai": [];
+  "diagnose-ai": [];
+  "analyze-plan": [];
   "update:script-continue-on-error": [value: boolean];
   "update:script-wrap-in-transaction": [value: boolean];
   "begin-transaction": [];
@@ -671,6 +674,8 @@ function handleExported(path: string, rows: number) {
 defineExpose({
   requestExport,
   insertSnippet,
+  insertAtCursor: (text: string) => sqlEditor.value?.insertAtCursor(text) ?? false,
+  getAiSnapshot: () => chartData.value,
   currentStatement: () => sqlEditor.value?.currentStatement() ?? "",
   runCheck,
   runEditorCommand: (
@@ -1097,6 +1102,25 @@ async function copyError(error: string) {
             AI
           </button>
           <button
+            v-if="
+              !showExplain &&
+              (!error || activePin) &&
+              activeResult?.isQuery &&
+              activeResult.rows.length
+            "
+            class="button ghost compact"
+            :disabled="running || !chartData?.visibleColumns.length"
+            :title="
+              running
+                ? '查询执行中'
+                : 'AI 解读当前筛选 / 排序 / 可见列的结果（不含数据行）'
+            "
+            @click="emit('interpret-ai')"
+          >
+            <Icon name="bolt" :size="13" />
+            AI 解读
+          </button>
+          <button
             class="button ghost compact"
             title="数据集与 HTML 报表"
             @click="emit('open-datasets')"
@@ -1114,22 +1138,22 @@ async function copyError(error: string) {
             <Icon name="download" :size="13" />
             导出…
           </button>
-          <button
-            class="icon-button"
-            :title="
-              resultCollapsed
-                ? '展开结果面板（⌘J）'
-                : '折叠结果面板（⌘J）'
-            "
-            :aria-label="resultCollapsed ? '展开结果面板' : '折叠结果面板'"
-            @click="emit('toggle-result')"
-          >
-            <Icon
-              :name="resultCollapsed ? 'chevron-up' : 'chevron-down'"
-              :size="14"
-            />
-          </button>
         </div>
+        <button
+          class="icon-button"
+          :title="
+            resultCollapsed
+              ? '展开结果面板（⌘J）'
+              : '折叠结果面板（⌘J）'
+          "
+          :aria-label="resultCollapsed ? '展开结果面板' : '折叠结果面板'"
+          @click="emit('toggle-result')"
+        >
+          <Icon
+            :name="resultCollapsed ? 'chevron-up' : 'chevron-down'"
+            :size="14"
+          />
+        </button>
       </div>
 
       <PinnedResultBar
@@ -1177,6 +1201,7 @@ async function copyError(error: string) {
         :result="explainResult"
         :error="explainError"
         :loading="explainLoading"
+        @analyze="emit('analyze-plan')"
       />
       <div v-else-if="error && !activePin" class="query-error">
         <div class="query-error-head">
@@ -1186,6 +1211,14 @@ async function copyError(error: string) {
           </span>
           <button class="button ghost compact" @click="copyError(error)">
             复制错误
+          </button>
+          <button
+            class="button ghost compact"
+            title="把当前 SQL 与错误交给 AI 诊断（需要先配置模型）"
+            @click="emit('diagnose-ai')"
+          >
+            <Icon name="bolt" :size="13" />
+            AI 诊断
           </button>
         </div>
         <pre class="query-error-body">{{ error }}</pre>
@@ -1258,6 +1291,7 @@ async function copyError(error: string) {
           v-show="!chartMode && !transposeMode && !profileMode && !activePin"
           :result="result"
           :running="running"
+          :driver="driver"
           :formats="columnFormats"
           @update:formats="columnFormats = $event"
           @hidden-change="liveHidden = $event"
@@ -1276,6 +1310,7 @@ async function copyError(error: string) {
           v-show="!chartMode && !transposeMode && !profileMode"
           :result="activePin.result"
           :running="false"
+          :driver="driver"
           :formats="columnFormats"
           @update:formats="columnFormats = $event"
           @hidden-change="pinnedHidden = $event"

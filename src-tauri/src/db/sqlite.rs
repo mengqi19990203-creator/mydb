@@ -946,6 +946,57 @@ impl DatabaseDriver for SqliteDriver {
         Ok(result.rows_affected())
     }
 
+    async fn read_cell_hex(
+        &self,
+        table: &str,
+        column: &str,
+        _data_type: &str,
+        keys: &[ColumnValue],
+        offset: u64,
+        length: u64,
+    ) -> Result<String, String> {
+        if keys.is_empty() {
+            return Err("读取原始字节需要主键条件".to_string());
+        }
+        let table_ref = quote_identifier(table);
+        let where_clause = keys
+            .iter()
+            .map(|key| {
+                if key.value.is_null() {
+                    format!("{} IS NULL", quote_identifier(&key.column))
+                } else {
+                    format!("{} = ?", quote_identifier(&key.column))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!(
+            "SELECT hex(substr({}, ?, ?)) FROM {table_ref} WHERE {where_clause} LIMIT 1",
+            quote_identifier(column)
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        let position = i64::try_from(offset.saturating_add(1)).unwrap_or(i64::MAX);
+        let take = i64::try_from(length).unwrap_or(i64::MAX);
+        query = query.bind(position).bind(take);
+        for key in keys {
+            if !key.value.is_null() {
+                query = bind_json_sqlite(query, &key.value);
+            }
+        }
+        let row = query
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
+        let Some(row) = row else {
+            return Err("找不到匹配的行".to_string());
+        };
+        let hex: Option<String> = row
+            .try_get(0)
+            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
+        hex.filter(|value| !value.is_empty())
+            .ok_or_else(|| "该字段为 NULL 或没有可读取的字节".to_string())
+    }
+
     async fn object_ddl(&self, kind: &str, name: &str) -> Result<String, String> {
         let object_type = match kind {
             "table" | "view" | "index" | "trigger" => kind,
@@ -1608,6 +1659,44 @@ mod tests {
             .await
             .expect("connect");
         (dir, driver)
+    }
+
+    #[tokio::test]
+    async fn reads_cell_bytes_slices_by_primary_key() {
+        let (_dir, driver) = test_driver().await;
+        driver
+            .execute(
+                "CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB, note TEXT)",
+                1000,
+            )
+            .await
+            .expect("create");
+        driver
+            .execute(
+                "INSERT INTO blobs (id, data, note) VALUES (1, X'48656C6C6F', 'hello')",
+                1000,
+            )
+            .await
+            .expect("insert");
+        let keys = [ColumnValue {
+            column: "id".to_string(),
+            value: json!(1),
+        }];
+        let all = driver
+            .read_cell_hex("blobs", "data", "BLOB", &keys, 0, 1024)
+            .await
+            .expect("read blob");
+        assert_eq!(all, "48656C6C6F");
+        let slice = driver
+            .read_cell_hex("blobs", "data", "BLOB", &keys, 1, 2)
+            .await
+            .expect("read slice");
+        assert_eq!(slice, "656C");
+        let text = driver
+            .read_cell_hex("blobs", "note", "TEXT", &keys, 0, 1024)
+            .await
+            .expect("read text");
+        assert_eq!(text, "68656C6C6F");
     }
 
     #[tokio::test]

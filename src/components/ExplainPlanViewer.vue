@@ -16,6 +16,10 @@ const props = defineProps<{
   loading: boolean;
 }>();
 
+const emit = defineEmits<{
+  analyze: [];
+}>();
+
 const view = ref<"tree" | "raw">("tree");
 const expanded = ref<Set<string>>(new Set());
 const selectedId = ref("");
@@ -163,6 +167,14 @@ async function copyDetail() {
         <button class="button ghost compact" @click="copyRaw">
           <Icon name="copy" :size="13" />
           复制原始计划
+        </button>
+        <button
+          class="button ghost compact"
+          title="把当前 SQL 与执行计划交给 AI 分析（只给建议，不执行 DDL）"
+          @click="emit('analyze')"
+        >
+          <Icon name="bolt" :size="13" />
+          AI 分析
         </button>
         <span v-if="notice" class="hint">{{ notice }}</span>
       </div>

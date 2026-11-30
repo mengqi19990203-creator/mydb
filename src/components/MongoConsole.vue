@@ -60,6 +60,8 @@ const emit = defineEmits<{
   "refresh-collections": [];
   notice: [message: string, kind: "info" | "error"];
   ready: [];
+  error: [message: string];
+  "ai-diagnose": [];
 }>();
 
 const draft = ref(loadMongoConsoleDraft(props.connectionId));
@@ -68,6 +70,11 @@ const outcomes = ref<MongoConsoleOutcome[]>([]);
 const activeOutcomeIndex = ref(0);
 const error = ref("");
 const confirmations = ref<MongoConsoleConfirmation[]>([]);
+
+function setError(message: string) {
+  error.value = message;
+  emit("error", message);
+}
 const pendingScript = ref("");
 const confirmChecked = ref(false);
 const runMode = ref<"statement" | "all">("statement");
@@ -409,7 +416,7 @@ function clearHistory() {
 function clearResults() {
   outcomes.value = [];
   activeOutcomeIndex.value = 0;
-  error.value = "";
+  setError("");
   confirmations.value = [];
 }
 
@@ -438,7 +445,7 @@ function applyResponse(
   }
   outcomes.value = response.outcomes;
   activeOutcomeIndex.value = response.error ? Math.max(0, response.outcomes.length - 1) : 0;
-  error.value = response.error ?? "";
+  setError(response.error ?? "");
   confirmations.value = [];
   pendingScript.value = "";
   if (response.database && response.database !== props.database) {
@@ -479,7 +486,7 @@ async function runWith(script: string, confirmed: boolean) {
     return;
   }
   running.value = true;
-  error.value = "";
+  setError("");
   try {
     const response = await api.mongoConsoleExecute(
       props.connectionId,
@@ -489,7 +496,7 @@ async function runWith(script: string, confirmed: boolean) {
     );
     applyResponse(response, script);
   } catch (reason) {
-    error.value = String(reason);
+    setError(String(reason));
     flash(String(reason), "error");
     addMongoConsoleHistory({
       command: script,
@@ -786,6 +793,9 @@ defineExpose({
       <div v-if="error" class="mongo-console-error" role="alert">
         <Icon name="warning" :size="14" />
         <span>{{ error }}</span>
+        <button class="link-button" @click="emit('ai-diagnose')">
+          AI 诊断
+        </button>
       </div>
       <template v-if="outcomes.length">
         <div v-if="outcomes.length > 1" class="mongo-console-tabs" role="tablist">

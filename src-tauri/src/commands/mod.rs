@@ -106,6 +106,8 @@ pub struct AppState {
     pub generate_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Running import wizard operations.
     pub import_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Running AI streaming requests, keyed by frontend request id.
+    pub ai_cancels: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     /// Statements currently executing, keyed by frontend operation id.
     pub running_queries: Mutex<HashMap<String, RunningQuery>>,
     /// Last QPS counter sample per connection: (taken at, counter value).

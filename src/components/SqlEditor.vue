@@ -32,9 +32,10 @@ import {
 } from "../lib/sql-statements";
 import {
   compressSql,
+  formatDialect,
   formatGuard,
+  formatSqlText,
   loadFormatOptions,
-  stripComments,
 } from "../lib/sql-format";
 import {
   resolveSqlNavigation,
@@ -124,16 +125,6 @@ export type EditorCommand =
   | "format-sql"
   | "compress-sql";
 
-function sqlFormatterLanguage() {
-  switch (props.driver) {
-    case "mysql":
-      return "mysql";
-    case "postgres":
-      return "postgresql";
-    default:
-      return "sqlite";
-  }
-}
 
 function replaceTarget(
   from: number,
@@ -180,20 +171,21 @@ async function formatSql() {
 
   emit("busy", true);
   try {
-    const { format: formatSqlText } = await import("sql-formatter");
     const options = loadFormatOptions();
-    const input = options.preserveComments ? text : stripComments(text);
-    const formatted = formatSqlText(input, {
-      language: sqlFormatterLanguage(),
-      keywordCase: options.keywordCase,
-      tabWidth: options.tabWidth,
-      linesBetweenQueries: options.linesBetweenQueries,
-    });
+    const formatted = await formatSqlText(
+      text,
+      formatDialect(props.driver),
+      options,
+    );
     if (!view) return;
     replaceTarget(target.from, target.to, formatted, target.selected);
     emit("notice", "已格式化 SQL", "info");
-  } catch {
-    emit("notice", "格式化失败，已保留原文", "error");
+  } catch (reason) {
+    emit(
+      "notice",
+      `格式化失败，已保留原文：${String(reason)}`,
+      "error",
+    );
   } finally {
     emit("busy", false);
   }
@@ -339,10 +331,31 @@ function revealRange(from: number, to: number) {
   view.focus();
 }
 
+function insertAtCursor(text: string): boolean {
+  if (!view) return false;
+  const position = view.state.selection.main.head;
+  const length = view.state.doc.length;
+  const before =
+    position > 0 ? view.state.sliceDoc(position - 1, position) : "";
+  const after =
+    position < length ? view.state.sliceDoc(position, position + 1) : "";
+  const prefix = before && !/\s/.test(before) ? "\n" : "";
+  const suffix = after && !/\s/.test(after) ? "\n" : "";
+  const insert = `${prefix}${text}${suffix}`;
+  view.dispatch({
+    changes: { from: position, insert },
+    selection: { anchor: position + insert.length },
+    scrollIntoView: true,
+  });
+  view.focus();
+  return true;
+}
+
 defineExpose({
   runCommand,
   formatSql,
   insertSnippet,
+  insertAtCursor,
   checkTarget,
   rangeTarget,
   revealRange,

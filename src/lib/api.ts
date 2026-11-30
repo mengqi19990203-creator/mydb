@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   BackupJob,
   BackupRun,
@@ -861,6 +861,33 @@ export function writeTextFile(path: string, contents: string): Promise<void> {
   return invoke("write_text_file", { path, contents });
 }
 
+export function readCellHex(
+  connectionId: string,
+  table: string,
+  column: string,
+  dataType: string,
+  keys: ColumnValue[],
+  offset = 0,
+  length = 2 * 1024 * 1024,
+): Promise<string> {
+  return invoke("read_cell_hex", {
+    connectionId,
+    table,
+    column,
+    dataType,
+    keys,
+    offset,
+    length,
+  });
+}
+
+export function writeBinaryFile(
+  path: string,
+  hex: string,
+): Promise<void> {
+  return invoke("write_binary_file", { path, hex });
+}
+
 export function readTextFile(path: string): Promise<string> {
   return invoke("read_text_file", { path });
 }
@@ -1342,23 +1369,45 @@ export function mongoCollectionStats(
   });
 }
 
-export function aiSaveApiKey(key: string): Promise<void> {
-  return invoke("ai_save_api_key", { key });
+export interface AiUsage {
+  inputTokens?: number | null;
+  outputTokens?: number | null;
 }
 
-export function aiHasApiKey(): Promise<boolean> {
-  return invoke("ai_has_api_key");
+export interface AiStreamResult {
+  text: string;
+  usage: AiUsage | null;
+  cancelled: boolean;
 }
 
-export function aiChat(payload: {
+export interface AiChatRequest {
   provider: string;
   baseUrl: string;
   model: string;
   systemPrompt: string;
   userPrompt: string;
   maxTokens?: number;
+  temperature?: number;
+  timeoutSeconds?: number;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
-}): Promise<string> {
+}
+
+export function aiSaveApiKey(
+  provider: string,
+  baseUrl: string,
+  key: string,
+): Promise<void> {
+  return invoke("ai_save_api_key", { provider, baseUrl, key });
+}
+
+export function aiHasApiKey(
+  provider: string,
+  baseUrl: string,
+): Promise<boolean> {
+  return invoke("ai_has_api_key", { provider, baseUrl });
+}
+
+export function aiChat(payload: AiChatRequest): Promise<string> {
   return invoke("ai_chat", {
     provider: payload.provider,
     baseUrl: payload.baseUrl,
@@ -1366,8 +1415,50 @@ export function aiChat(payload: {
     systemPrompt: payload.systemPrompt,
     userPrompt: payload.userPrompt,
     maxTokens: payload.maxTokens ?? 2048,
+    temperature: payload.temperature ?? 0.2,
+    timeoutSeconds: payload.timeoutSeconds ?? 120,
     history: payload.history ?? [],
   });
+}
+
+/**
+ * Streams an AI reply. Deltas arrive through `onDelta`; the promise resolves
+ * with the complete text, token usage and cancellation state.
+ */
+export function aiChatStream(
+  payload: AiChatRequest & { requestId: string },
+  onDelta: (text: string) => void,
+): Promise<AiStreamResult> {
+  const channel = new Channel<{ kind?: string; text?: string | null }>();
+  channel.onmessage = (event) => {
+    if (event.kind === "delta" && event.text) {
+      onDelta(event.text);
+    }
+  };
+  return invoke<AiStreamResult>("ai_chat_stream", {
+    provider: payload.provider,
+    baseUrl: payload.baseUrl,
+    model: payload.model,
+    systemPrompt: payload.systemPrompt,
+    userPrompt: payload.userPrompt,
+    maxTokens: payload.maxTokens ?? 2048,
+    temperature: payload.temperature ?? 0.2,
+    timeoutSeconds: payload.timeoutSeconds ?? 120,
+    history: payload.history ?? [],
+    requestId: payload.requestId,
+    onEvent: channel,
+  });
+}
+
+export function aiCancel(requestId: string): Promise<void> {
+  return invoke("ai_cancel", { requestId });
+}
+
+export function aiListModels(
+  provider: string,
+  baseUrl: string,
+): Promise<string[]> {
+  return invoke("ai_list_models", { provider, baseUrl });
 }
 
 export function mongoListUsers(

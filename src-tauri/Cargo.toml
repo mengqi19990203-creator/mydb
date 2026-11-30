@@ -40,7 +40,7 @@ rust_xlsxwriter = "0.104.0"
 percent-encoding = "2.3"
 calamine = { version = "0.38.0", features = ["dates"] }
 mongodb = "3.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

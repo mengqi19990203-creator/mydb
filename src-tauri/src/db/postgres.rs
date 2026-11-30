@@ -1324,6 +1324,81 @@ impl DatabaseDriver for PostgresDriver {
         Ok(result.rows_affected())
     }
 
+    async fn read_cell_hex(
+        &self,
+        table: &str,
+        column: &str,
+        data_type: &str,
+        keys: &[ColumnValue],
+        offset: u64,
+        length: u64,
+    ) -> Result<String, String> {
+        if keys.is_empty() {
+            return Err("读取原始字节需要主键条件".to_string());
+        }
+        let schema = self.current_schema().await;
+        let table_ref = qualified_identifier(&schema, table);
+        let columns = self.list_columns(table).await?;
+        let column_ref = quote_identifier(column);
+        let binary = {
+            let kind = data_type.to_ascii_lowercase();
+            kind.contains("bytea")
+                || kind.contains("blob")
+                || kind.contains("binary")
+                || kind.contains("image")
+        };
+        let expression = if binary {
+            format!("encode(substring({column_ref} from $1 for $2), 'hex')")
+        } else {
+            format!(
+                "encode(convert_to(substring({column_ref}::text from $1 for $2), 'UTF8'), 'hex')"
+            )
+        };
+        let mut parameter = 2;
+        let key_clause = keys
+            .iter()
+            .map(|key| {
+                if key.value.is_null() {
+                    format!("{} IS NULL", quote_identifier(&key.column))
+                } else {
+                    parameter += 1;
+                    format!(
+                        "{} = ${}{}",
+                        quote_identifier(&key.column),
+                        parameter,
+                        cast_for(&columns, &key.column)
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!(
+            "SELECT {expression} FROM {table_ref} WHERE {key_clause} LIMIT 1"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        // PostgreSQL's substring(bytea/text from int for int) takes int4.
+        let position = i32::try_from(offset.saturating_add(1)).unwrap_or(i32::MAX);
+        let take = i32::try_from(length).unwrap_or(i32::MAX);
+        query = query.bind(position).bind(take);
+        for key in keys {
+            if !key.value.is_null() {
+                query = bind_json_postgres(query, &key.value);
+            }
+        }
+        let row = query
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
+        let Some(row) = row else {
+            return Err("找不到匹配的行".to_string());
+        };
+        let hex: Option<String> = row
+            .try_get(0)
+            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
+        hex.filter(|value| !value.is_empty())
+            .ok_or_else(|| "该字段为 NULL 或没有可读取的字节".to_string())
+    }
+
     async fn object_ddl(&self, kind: &str, name: &str) -> Result<String, String> {
         let schema = self.current_schema().await;
         match kind {

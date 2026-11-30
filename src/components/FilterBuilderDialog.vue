@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, reactive, watch } from "vue";
 import Icon from "./Icon.vue";
+import AiFilterPrompt from "./AiFilterPrompt.vue";
 import { quoteIdentifier, sqlLiteral } from "../lib/sql-literal";
+import type { AiFilterCondition } from "../lib/ai-filter";
 import type { ColumnInfo, Driver } from "../lib/types";
 
 interface Condition {
@@ -35,6 +37,25 @@ const OPERATORS = [
 ] as const;
 
 const conditions = reactive<Condition[]>([]);
+
+const aiColumns = computed(() =>
+  props.columns.map((column) => ({
+    name: column.name,
+    type: column.dataType,
+  })),
+);
+
+function applyAiConditions(next: AiFilterCondition[]) {
+  conditions.splice(
+    0,
+    conditions.length,
+    ...next.map((condition) => ({
+      column: condition.column,
+      operator: condition.operator,
+      value: condition.value,
+    })),
+  );
+}
 
 const noValueOperator = (operator: string) =>
   operator === "IS NULL" || operator === "IS NOT NULL";
@@ -106,6 +127,12 @@ function apply() {
         </button>
       </header>
       <div class="connection-form">
+        <AiFilterPrompt
+          kind="where"
+          :columns="aiColumns"
+          :driver="driver"
+          @apply-conditions="applyAiConditions"
+        />
         <div class="filter-condition-list">
           <div
             v-for="(condition, index) in conditions"

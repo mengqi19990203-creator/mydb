@@ -16,7 +16,8 @@ export type PaletteIcon =
   | "target"
   | "download"
   | "upload"
-  | "more";
+  | "more"
+  | "home";
 
 export type PaletteKind =
   | "connection"

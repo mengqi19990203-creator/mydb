@@ -2,6 +2,12 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
+import { loadAiSettings } from "../lib/ai-settings";
+import {
+  buildAiTablePrompt,
+  parseAiTableResponse,
+  type AiTableDraft,
+} from "../lib/ai-schema";
 import { writeClipboard } from "../lib/clipboard";
 import type { Driver, TableInfo } from "../lib/types";
 
@@ -82,12 +88,23 @@ const availableTables = ref<TableInfo[]>([]);
 const error = ref("");
 const message = ref("");
 const executing = ref(false);
+const aiPrompt = ref("");
+const aiGenerating = ref(false);
+const aiError = ref("");
+const aiNotice = ref("");
+/// Types suggested by the model that are not in the built-in dropdown.
+const aiTypes = ref<string[]>([]);
 
-const typeOptions = computed(() => {
+const baseTypeOptions = computed(() => {
   if (props.driver === "mysql") return mysqlTypes;
   if (props.driver === "postgres") return postgresTypes;
   return sqliteTypes;
 });
+
+const typeOptions = computed(() => [
+  ...baseTypeOptions.value,
+  ...aiTypes.value.filter((type) => !baseTypeOptions.value.includes(type)),
+]);
 
 function defaultColumn(index: number): DraftColumn {
   if (index === 0) {
@@ -133,6 +150,140 @@ function reset() {
   tableComment.value = "";
   error.value = "";
   message.value = "";
+  aiPrompt.value = "";
+  aiGenerating.value = false;
+  aiError.value = "";
+  aiNotice.value = "";
+  aiTypes.value = [];
+}
+
+function currentDraft(): AiTableDraft {
+  return {
+    tableName: tableName.value.trim(),
+    tableComment: tableComment.value.trim(),
+    columns: columns.value
+      .filter((column) => column.name.trim())
+      .map((column) => ({
+        name: column.name.trim(),
+        type: column.type,
+        nullable: column.nullable,
+        primaryKey: column.primaryKey,
+        autoIncrement: column.autoIncrement,
+        defaultValue: column.defaultValue,
+        comment: column.comment,
+      })),
+    indexes: indexes.value
+      .map((index) => ({
+        name: index.name.trim(),
+        columns: splitColumns(index.columns),
+        unique: index.unique,
+      }))
+      .filter((index) => index.columns.length > 0),
+    foreignKeys: foreignKeys.value
+      .filter(
+        (foreignKey) =>
+          splitColumns(foreignKey.columns).length > 0 &&
+          splitColumns(foreignKey.referencedColumns).length > 0 &&
+          foreignKey.referencedTable,
+      )
+      .map((foreignKey) => ({
+        name: foreignKey.name.trim(),
+        columns: splitColumns(foreignKey.columns),
+        referencedTable: foreignKey.referencedTable,
+        referencedColumns: splitColumns(foreignKey.referencedColumns),
+        onDelete: foreignKey.onDelete,
+        onUpdate: foreignKey.onUpdate,
+      })),
+  };
+}
+
+/// On a freshly opened dialog the designer still holds the `id` / `name`
+/// template. Do not send that template as if it were a user design, or the
+/// model may keep a stray `name` column on the first generation.
+function aiDraft(): AiTableDraft {
+  const draft = currentDraft();
+  const pristine =
+    !draft.tableName &&
+    !draft.tableComment &&
+    draft.indexes.length === 0 &&
+    draft.foreignKeys.length === 0 &&
+    draft.columns.length === 2 &&
+    draft.columns.every(
+      (column) => column.name === "id" || column.name === "name",
+    );
+  return pristine
+    ? {
+        tableName: "",
+        tableComment: "",
+        columns: [],
+        indexes: [],
+        foreignKeys: [],
+      }
+    : draft;
+}
+
+async function generateAiDesign() {
+  if (!aiPrompt.value.trim() || aiGenerating.value) return;
+  const settings = loadAiSettings();
+  if (!settings.baseUrl || !settings.model) {
+    aiError.value =
+      "请先在设置中心配置 AI 供应商、Base URL 和模型。";
+    return;
+  }
+  aiGenerating.value = true;
+  aiError.value = "";
+  aiNotice.value = "";
+  try {
+    const referenceTables = availableTables.value.map((table) => table.name);
+    const prompt = buildAiTablePrompt({
+      description: aiPrompt.value.trim(),
+      driver: props.driver,
+      draft: aiDraft(),
+      referencedTables: referenceTables,
+    });
+    const text = await api.aiChat({
+      provider: settings.provider,
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      systemPrompt: prompt.systemPrompt,
+      userPrompt: prompt.userPrompt,
+      maxTokens: Math.min(settings.maxTokens, 2000),
+      temperature: 0.2,
+      timeoutSeconds: settings.timeoutSeconds,
+      history: [],
+    });
+    if (!props.open) return;
+    error.value = "";
+    message.value = "";
+    const suggestion = parseAiTableResponse(text, referenceTables);
+    if (suggestion.tableName) {
+      tableName.value = suggestion.tableName;
+    }
+    if (suggestion.tableComment) {
+      tableComment.value = suggestion.tableComment;
+    }
+    columns.value = suggestion.columns.map((column) => ({ ...column }));
+    indexes.value = suggestion.indexes.map((index) => ({
+      name: index.name,
+      columns: index.columns.join(", "),
+      unique: index.unique,
+    }));
+    foreignKeys.value = suggestion.foreignKeys.map((foreignKey) => ({
+      ...foreignKey,
+      columns: foreignKey.columns.join(", "),
+      referencedColumns: foreignKey.referencedColumns.join(", "),
+    }));
+    const extras = suggestion.columns
+      .map((column) => column.type)
+      .filter((type) => !baseTypeOptions.value.includes(type));
+    aiTypes.value = [...new Set(extras)];
+    aiNotice.value = `已生成 ${suggestion.columns.length} 个字段、${suggestion.indexes.length} 个索引、${suggestion.foreignKeys.length} 个外键；请检查字段与 DDL 预览后手动执行。只发送了描述与当前设计。`;
+    aiPrompt.value = "";
+  } catch (reason) {
+    aiError.value = String(reason);
+  } finally {
+    aiGenerating.value = false;
+  }
 }
 
 async function loadReferencedTables() {
@@ -667,6 +818,33 @@ async function execute() {
       </header>
 
       <div class="connection-form">
+        <section class="ai-table-design">
+          <div class="draft-columns-head">
+            <span>AI 描述建表</span>
+            <button
+              class="button ghost compact"
+              :disabled="aiGenerating || !aiPrompt.trim()"
+              @click="generateAiDesign"
+            >
+              <Icon name="bolt" :size="14" />
+              {{ aiGenerating ? "生成中…" : "生成设计" }}
+            </button>
+          </div>
+          <textarea
+            v-model="aiPrompt"
+            rows="2"
+            spellcheck="false"
+            placeholder="例如：订单表，包含订单号、用户 ID、金额、状态（pending / paid / cancelled）和创建时间；需要按用户与状态查询，金额不能为空"
+            @keydown.meta.enter.prevent="generateAiDesign"
+            @keydown.ctrl.enter.prevent="generateAiDesign"
+          ></textarea>
+          <p class="draft-hint">
+            只发送描述与当前设计，不发送数据库数据；再次描述可在当前设计上修改。生成后请检查 DDL 预览，执行仍需手动点击。
+          </p>
+          <p v-if="aiError" class="message error">{{ aiError }}</p>
+          <p v-else-if="aiNotice" class="draft-hint">{{ aiNotice }}</p>
+        </section>
+
         <div class="form-grid">
           <label class="span-2">
             表名
@@ -892,6 +1070,21 @@ async function execute() {
 </template>
 
 <style scoped>
+.ai-table-design {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+
+.ai-table-design textarea {
+  width: 100%;
+  min-height: 48px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
 .table-comment-field {
   margin-top: 10px;
 }

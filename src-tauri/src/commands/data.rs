@@ -699,6 +699,37 @@ fn connection_driver(app: &AppHandle, connection_id: &str) -> Result<String, Str
 }
 
 #[tauri::command]
+pub async fn read_cell_hex(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    table: String,
+    column: String,
+    data_type: Option<String>,
+    keys: Vec<ColumnValue>,
+    offset: Option<u64>,
+    length: Option<u64>,
+) -> Result<String, String> {
+    ensure_table(&table)?;
+    if column.trim().is_empty() {
+        return Err("字段名不能为空".to_string());
+    }
+    let driver = driver_for(&app, &state, &connection_id).await?;
+    let offset = offset.unwrap_or(0);
+    let length = length.unwrap_or(2 * 1024 * 1024).clamp(1, 8 * 1024 * 1024);
+    driver
+        .read_cell_hex(
+            &table,
+            &column,
+            &data_type.unwrap_or_default(),
+            &keys,
+            offset,
+            length,
+        )
+        .await
+}
+
+#[tauri::command]
 pub fn write_text_file(path: String, contents: String) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("文件路径不能为空".to_string());
@@ -707,6 +738,88 @@ pub fn write_text_file(path: String, contents: String) -> Result<(), String> {
 }
 
 const MAX_TEXT_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_BINARY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex.trim();
+    let cleaned = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if cleaned.is_empty() {
+        return Err("二进制内容为空".to_string());
+    }
+    if cleaned.len() % 2 != 0 {
+        return Err("十六进制内容长度必须为偶数".to_string());
+    }
+    let mut bytes = Vec::with_capacity(cleaned.len() / 2);
+    let raw = cleaned.as_bytes();
+    for chunk in raw.chunks_exact(2) {
+        let digit = |value: u8| -> Result<u8, String> {
+            match value {
+                b'0'..=b'9' => Ok(value - b'0'),
+                b'a'..=b'f' => Ok(value - b'a' + 10),
+                b'A'..=b'F' => Ok(value - b'A' + 10),
+                _ => Err("十六进制内容包含非法字符".to_string()),
+            }
+        };
+        bytes.push((digit(chunk[0])? << 4) | digit(chunk[1])?);
+        if bytes.len() as u64 > MAX_BINARY_FILE_BYTES {
+            return Err("二进制内容超过 64 MB 上限".to_string());
+        }
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub fn write_binary_file(path: String, hex: String) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("文件路径不能为空".to_string());
+    }
+    let bytes = decode_hex_bytes(&hex)?;
+    write_binary_file_atomic(std::path::Path::new(&path), &bytes)
+}
+
+fn write_binary_file_atomic(
+    path: &std::path::Path,
+    contents: &[u8],
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "文件路径无效".to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        stamp
+    ));
+    std::fs::write(&temp, contents).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        format!("写入二进制文件失败: {error}")
+    })?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&temp, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("写入二进制文件失败: {error}"));
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub fn quit_app(app: tauri::AppHandle) {

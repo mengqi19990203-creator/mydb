@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import Icon from "./Icon.vue";
+import AiFilterPrompt from "./AiFilterPrompt.vue";
+import type { AiFilterCondition } from "../lib/ai-filter";
 import {
   RESULT_FILTER_LIMIT,
   RESULT_FILTER_OPERATORS,
@@ -27,6 +29,7 @@ const emit = defineEmits<{
   clear: [];
   close: [];
   "update:caseSensitive": [value: boolean];
+  "ai-conditions": [conditions: AiFilterCondition[]];
 }>();
 
 const activeCount = computed(
@@ -83,6 +86,12 @@ function isNumericOperator(operator: string): boolean {
       </button>
       <button class="button ghost compact" @click="emit('close')">关闭</button>
     </div>
+
+    <AiFilterPrompt
+      kind="result"
+      :columns="columns"
+      @apply-conditions="emit('ai-conditions', $event)"
+    />
 
     <div class="result-filter-conditions">
       <div

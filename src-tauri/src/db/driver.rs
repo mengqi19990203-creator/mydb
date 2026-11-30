@@ -325,6 +325,20 @@ pub trait DatabaseDriver: Send + Sync {
         keys: &[ColumnValue],
         single_row: bool,
     ) -> Result<u64, String>;
+    /// Reads a slice of one cell's raw bytes as uppercase hex. `keys` must
+    /// uniquely identify the row (primary key). Offsets are zero-based;
+    /// callers cap `length` so a detail preview cannot pull an unbounded LOB.
+    async fn read_cell_hex(
+        &self,
+        _table: &str,
+        _column: &str,
+        _data_type: &str,
+        _keys: &[ColumnValue],
+        _offset: u64,
+        _length: u64,
+    ) -> Result<String, String> {
+        Err("当前驱动不支持读取单元格原始字节".to_string())
+    }
     /// Foreign keys declared on `table`, used by the ER diagram.
     async fn list_foreign_keys(&self, _table: &str) -> Result<Vec<ForeignKeyInfo>, String> {
         Ok(Vec::new())

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import AiFilterPrompt from "./AiFilterPrompt.vue";
 import AiSqlDialog from "./AiSqlDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import Icon from "./Icon.vue";
@@ -110,6 +111,8 @@ const statsTarget = ref<MongoCollectionInfo | null>(null);
 const usersOpen = ref(false);
 const consoleRef = ref<InstanceType<typeof MongoConsole> | null>(null);
 const aiOpen = ref(false);
+const aiInitialMode = ref<"fix" | undefined>(undefined);
+const consoleError = ref("");
 const mongoAiSql = ref("");
 const pendingMongoAi = ref<{ text: string; replace: boolean } | null>(null);
 const indexDialogOpen = ref(false);
@@ -187,9 +190,26 @@ const mongoAiContext = computed(() => {
     .join("\n");
 });
 
+const aiSessionKey = computed(
+  () => `mongo:${props.connectionId}:${database.value}`,
+);
+
 function openMongoAi() {
+  aiInitialMode.value = undefined;
   mongoAiSql.value = consoleRef.value?.currentScript() ?? "";
   aiOpen.value = true;
+}
+
+function diagnoseMongoAi() {
+  aiInitialMode.value = "fix";
+  mongoAiSql.value = consoleRef.value?.currentScript() ?? "";
+  aiOpen.value = true;
+}
+
+function applyMongoAiFilter(filter: string) {
+  filterDraft.value = filter;
+  docsError.value = "";
+  flashToast("已填入 AI 筛选 JSON，请确认后手动查询");
 }
 
 async function applyMongoAi(text: string, replace: boolean) {
@@ -836,6 +856,7 @@ async function switchMode(
   next: "documents" | "console" | "aggregation" | "indexes" | "gridfs",
 ) {
   mode.value = next;
+  if (next !== "console") consoleError.value = "";
   if (next === "indexes") await loadIndexes();
 }
 
@@ -1577,6 +1598,8 @@ onBeforeUnmount(() => {
             @ready="flushPendingMongoAi"
             @refresh-collections="refreshAfterConsoleWrite"
             @notice="flashToast"
+            @error="consoleError = $event"
+            @ai-diagnose="diagnoseMongoAi"
           />
         </template>
 
@@ -1591,6 +1614,11 @@ onBeforeUnmount(() => {
 
         <template v-else-if="mode === 'documents'">
           <div class="mongo-filterbar">
+            <AiFilterPrompt
+              kind="mongo"
+              :fields="fields"
+              @apply-mongo="applyMongoAiFilter"
+            />
             <label class="mongo-filter-field">
               <span>筛选 JSON</span>
               <input
@@ -1660,6 +1688,9 @@ onBeforeUnmount(() => {
         <template v-if="mode !== 'indexes' && mode !== 'console'">
           <p v-if="displayError" class="data-message warning mongo-error">
             {{ displayError }}
+            <button class="link-button" @click="diagnoseMongoAi">
+              AI 诊断
+            </button>
           </p>
           <div
             v-if="mode === 'documents' && pendingCount"
@@ -2137,8 +2168,10 @@ onBeforeUnmount(() => {
       :database="database"
       :schema="null"
       :schema-context="mongoAiContext"
+      :session-key="aiSessionKey"
       language="mongodb"
-      :error="docsError || aggregationError"
+      :error="docsError || aggregationError || consoleError"
+      :initial-mode="aiInitialMode"
       @close="aiOpen = false"
       @insert="insertMongoAi"
       @replace="replaceMongoAi"

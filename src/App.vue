@@ -24,6 +24,7 @@ import ErDiagram from "./components/ErDiagram.vue";
 import GenerateDataDialog from "./components/GenerateDataDialog.vue";
 import GlobalSearchDialog from "./components/GlobalSearchDialog.vue";
 import HistoryPanel from "./components/HistoryPanel.vue";
+import HomeView from "./components/HomeView.vue";
 import Icon from "./components/Icon.vue";
 import ImportWizardDialog from "./components/ImportWizardDialog.vue";
 import MongoWorkspace from "./components/MongoWorkspace.vue";
@@ -78,6 +79,31 @@ import {
   type PaletteRecentEntry,
 } from "./lib/command-palette";
 import { readClipboard, writeClipboard } from "./lib/clipboard";
+import {
+  formatDialect,
+  formatGuard,
+  formatSqlText,
+  loadFormatOptions,
+} from "./lib/sql-format";
+import {
+  AI_SAMPLE_ROW_LIMIT,
+  buildAiResultSummary,
+  buildAiSampleRows,
+} from "./lib/ai-result-context";
+import {
+  loadFavoriteConnections,
+  loadRecentConnections,
+  loadRecentObjects,
+  recordRecentConnection,
+  recordRecentObject,
+  saveFavoriteConnections,
+  saveRecentConnections,
+  saveRecentObjects,
+  toggleFavoriteConnection,
+  type HomeConnectionItem,
+  type HomeObjectItem,
+  type RecentObjectEntry,
+} from "./lib/home-workspace";
 import { hasSqlContent, splitSqlStatements } from "./lib/sql-statements";
 import {
   defaultParameterValue,
@@ -473,19 +499,29 @@ const dangerousScope = computed(
 );
 const datasetsOpen = ref(false);
 const aiSqlOpen = ref(false);
+/// Which editor opened the AI dialog. Split view has its own query tab and
+/// must receive inserts / replacements instead of the active left tab.
+const aiTarget = ref<"main" | "split">("main");
+/// Set when a toolbar entry opens a specific AI mode (interpret result /
+/// diagnose error / analyze plan). Undefined keeps the default behavior.
+const aiInitialMode = ref<
+  "generate" | "explain" | "optimize" | "fix" | "interpret" | undefined
+>(undefined);
+
+function aiTableColumns(table: ScopeTableColumns): string {
+  return table.columns
+    .map((column) =>
+      column.comment
+        ? `${column.name} ${column.dataType} /* ${column.comment.replaceAll("*/", "* /")} */`
+        : `${column.name} ${column.dataType}`,
+    )
+    .join(", ");
+}
+
 const aiSchemaContext = computed(() =>
   completionTables.value
-    .map((table) => {
-      const columns = table.columns
-        .map((column) =>
-          column.comment
-            ? `${column.name} ${column.dataType} /* ${column.comment.replaceAll("*/", "* /")} */`
-            : `${column.name} ${column.dataType}`,
-        )
-        .join(", ");
-      return `${table.kind} ${table.name} (${columns})`;
-    })
-    .slice(0, 100)
+    .slice(0, 200)
+    .map((table) => `${table.kind} ${table.name} (${aiTableColumns(table)})`)
     .join("\n"),
 );
 const datasetCurrent = computed<DatasetSource | null>(() => {
@@ -572,6 +608,9 @@ function createQueryTab(
 
 const QUERY_TABS_STORAGE_KEY = "mydb.queryTabs.v1";
 let tabsRestored = false;
+/// Whether the startup restore produced at least one query tab. When false,
+/// the app opens on the home tab instead of the placeholder query.
+let restoredQueryTabsFromStorage = false;
 let pendingRestoredActiveTabId: string | null = null;
 let tabsSaveTimer = 0;
 
@@ -685,9 +724,18 @@ watch(
   { immediate: true },
 );
 
+/// Fixed, non-closable workspace tab that hosts the home page.
+const HOME_TAB_ID = "home";
 const tabOrder = ref<string[]>([firstTab.id]);
 const activeWorkspaceTabId = ref<string>(firstTab.id);
 const PINNED_TABS_KEY = "mydb.pinnedTabs.v1";
+
+const recentConnections = ref(loadRecentConnections());
+const favoriteConnections = ref<string[]>(loadFavoriteConnections());
+const recentObjects = ref<RecentObjectEntry[]>(loadRecentObjects());
+const favoriteConnectionIds = computed(
+  () => new Set(favoriteConnections.value),
+);
 
 function loadPinnedTabs(): string[] {
   try {
@@ -897,13 +945,111 @@ const activeTable = computed(() => activeTableTab.value?.table ?? null);
 const activeTableConnectionId = computed(
   () => activeTableTab.value?.connectionId ?? null,
 );
+
+const aiTab = computed<QueryTab | null>(() => {
+  if (aiTarget.value === "split" && splitView.value?.kind === "query") {
+    return splitView.value.query;
+  }
+  return activeTab.value ?? null;
+});
+
+function openAiForTarget(
+  target: "main" | "split",
+  mode?: "generate" | "explain" | "optimize" | "fix" | "interpret",
+): void {
+  aiTarget.value = target;
+  aiInitialMode.value = mode;
+  aiSqlOpen.value = true;
+}
+
+function aiSnapshot() {
+  if (!aiSqlOpen.value) return null;
+  const workspace =
+    aiTarget.value === "split"
+      ? splitQueryWorkspaceRef.value
+      : queryWorkspaceRef.value;
+  return workspace?.getAiSnapshot?.() ?? null;
+}
+
+const aiResultSummary = computed(() => {
+  if (!aiSqlOpen.value) return "";
+  const snapshot = aiSnapshot();
+  const liveResult = aiTab.value?.result;
+  const columns =
+    snapshot && snapshot.columns.length
+      ? snapshot.columns
+      : liveResult?.isQuery
+        ? liveResult.columns
+        : [];
+  const rows =
+    snapshot && snapshot.columns.length
+      ? snapshot.rows
+      : liveResult?.isQuery
+        ? liveResult.rows
+        : [];
+  if (!columns.length || !rows.length) return "";
+  const visibleColumns =
+    snapshot && snapshot.visibleColumns.length
+      ? snapshot.visibleColumns
+      : columns.map((name, index) => ({ name, index }));
+  return buildAiResultSummary({
+    columns,
+    visibleColumns,
+    rows: rows.slice(0, 2000),
+    truncated:
+      Boolean(snapshot?.truncated ?? liveResult?.truncated) ||
+      rows.length > 2000,
+    sourceLabel: "当前显示结果",
+  });
+});
+
+const aiSample = computed(() => {
+  if (!aiSqlOpen.value) return null;
+  const snapshot = aiSnapshot();
+  if (!snapshot?.columns.length || !snapshot.rows.length) return null;
+  if (!snapshot.visibleColumns.length) return null;
+  return buildAiSampleRows({
+    columns: snapshot.columns,
+    visibleColumns: snapshot.visibleColumns,
+    rows: snapshot.rows,
+    limit: AI_SAMPLE_ROW_LIMIT,
+  });
+});
+
+const aiExplainContext = computed(() => {
+  if (!aiSqlOpen.value) return "";
+  const explain = aiTab.value?.explainResult;
+  if (!explain) return "";
+  const rows = explain.result.rows
+    .slice(0, 300)
+    .map((row) =>
+      row
+        .map((value) => {
+          if (value === null || value === undefined) return "NULL";
+          if (typeof value === "object") return JSON.stringify(value);
+          return String(value);
+        })
+        .join("\t"),
+    )
+    .join("\n");
+  return `执行计划（${explain.driver}，${explain.format}）：\n${rows}`.slice(
+    0,
+    30_000,
+  );
+});
+
+const aiSessionKey = computed(() => {
+  const tab = aiTab.value;
+  return tab ? `sql:${tab.id}` : "sql:none";
+});
 const tableMode = computed<"data" | "structure">({
   get: () => activeTableTab.value?.mode ?? "data",
   set: (value) => {
     if (activeTableTab.value) activeTableTab.value.mode = value;
   },
 });
-const viewMode = computed<"sql" | "table" | "er" | "empty">(() => {
+const viewMode = computed<"home" | "sql" | "table" | "er" | "empty">(() => {
+  if (activeWorkspaceTabId.value === HOME_TAB_ID) return "home";
   if (isMongoConnection.value) return "empty";
   if (activeTableTab.value) return "table";
   if (activeErTab.value) return "er";
@@ -1701,6 +1847,235 @@ function sourceMatches(
   );
 }
 
+function isFavoriteConnection(id: string): boolean {
+  return favoriteConnectionIds.value.has(id);
+}
+
+function toggleFavoriteConnectionById(id: string): void {
+  const next = toggleFavoriteConnection(favoriteConnections.value, id);
+  favoriteConnections.value = next;
+  saveFavoriteConnections(next);
+  status.value = next.includes(id) ? "已收藏连接" : "已取消收藏";
+}
+
+function recordRecentConnectionUse(id: string): void {
+  const next = recordRecentConnection(recentConnections.value, id);
+  recentConnections.value = next;
+  saveRecentConnections(next);
+}
+
+function recordRecentObjectUse(
+  connectionId: string,
+  database: string | null,
+  schema: string | null,
+  kind: string,
+  name: string,
+): void {
+  const next = recordRecentObject(recentObjects.value, {
+    connectionId,
+    database: database ?? "",
+    schema: schema ?? "",
+    kind,
+    name,
+  });
+  recentObjects.value = next;
+  saveRecentObjects(next);
+}
+
+const homeConnectionItems = computed<HomeConnectionItem[]>(() => {
+  const byId = new Map(
+    connections.value.map((connection) => [connection.id, connection]),
+  );
+  return recentConnections.value
+    .map((entry) => byId.get(entry.connectionId))
+    .filter((connection): connection is ConnectionConfig => Boolean(connection))
+    .map((connection) => ({
+      connection,
+      target: connectionTarget(connection),
+      favorite: favoriteConnectionIds.value.has(connection.id),
+    }));
+});
+
+const homeRecentConnections = computed(() => homeConnectionItems.value);
+
+const homeFavoriteConnections = computed<HomeConnectionItem[]>(() => {
+  const byId = new Map(
+    connections.value.map((connection) => [connection.id, connection]),
+  );
+  return favoriteConnections.value
+    .map((id) => byId.get(id))
+    .filter((connection): connection is ConnectionConfig => Boolean(connection))
+    .map((connection) => ({
+      connection,
+      target: connectionTarget(connection),
+      favorite: true,
+    }));
+});
+
+const homeRecentObjects = computed<HomeObjectItem[]>(() => {
+  const byId = new Map(
+    connections.value.map((connection) => [connection.id, connection]),
+  );
+  return recentObjects.value
+    .map((entry) => {
+      const connection = byId.get(entry.connectionId);
+      if (!connection) return null;
+      const scopeLabel = [entry.database, entry.schema]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        entry,
+        connectionName: connection.name,
+        scopeLabel,
+      };
+    })
+    .filter((item): item is HomeObjectItem => Boolean(item));
+});
+
+function openHome(): void {
+  if (standaloneQueryWindow) return;
+  void activateWorkspaceTabById(HOME_TAB_ID);
+}
+
+/// The home page "new query" action: SQL connections get a query tab, while
+/// Redis / MongoDB open their own workspace instead of a SQL editor.
+function homeNewQuery(): void {
+  if (isRedisConnection.value) {
+    redisWorkspaceOpen.value = true;
+    leaveHomeForWorkspace();
+    return;
+  }
+  if (isMongoConnection.value) {
+    leaveHomeForWorkspace();
+    return;
+  }
+  newQuery();
+}
+
+/// Leaves the home tab without touching the restored workspace state; used by
+/// the Redis / MongoDB workspace tabs, which do not have their own tab ids.
+function leaveHomeForWorkspace(): void {
+  if (activeWorkspaceTabId.value === HOME_TAB_ID) {
+    activeWorkspaceTabId.value = "";
+  }
+}
+
+async function openHistoryFromHome(entry: HistoryEntry): Promise<void> {
+  const connection = connectionFor(entry.connectionId);
+  if (!connection) {
+    status.value = "该历史记录所属连接已不存在";
+    return;
+  }
+  if (connection.driver === "redis" || connection.driver === "mongodb") {
+    status.value = "该历史记录所属连接不支持 SQL 编辑";
+    return;
+  }
+  if (
+    entry.connectionId !== selectedId.value ||
+    activeWorkspaceTabId.value === HOME_TAB_ID
+  ) {
+    await selectConnection(entry.connectionId);
+  }
+  let tab = tabs.value.find((item) =>
+    sourceMatches(
+      item,
+      selectedId.value,
+      activeDatabase.value,
+      activeSchema.value,
+    ),
+  );
+  if (!tab) {
+    tab = ensureTabForSource(true);
+  } else {
+    activeTabId.value = tab.id;
+    activeWorkspaceTabId.value = tab.id;
+  }
+  if (tab.inTransaction) {
+    void api.closeTransactionSession(tab.id);
+    tab.inTransaction = false;
+    tab.transactionBusy = false;
+  }
+  tab.sql = entry.sql;
+  tab.error = null;
+  status.value = `已载入历史 SQL：${tab.title}`;
+}
+
+async function openRecentObjectFromHome(
+  entry: RecentObjectEntry,
+): Promise<void> {
+  const connection = connectionFor(entry.connectionId);
+  if (!connection) {
+    status.value = "最近对象所属连接已不存在";
+    return;
+  }
+  if (connection.driver === "redis" || connection.driver === "mongodb") {
+    status.value = "该最近对象所属连接不支持表浏览";
+    return;
+  }
+  if (
+    entry.connectionId !== selectedId.value ||
+    activeWorkspaceTabId.value === HOME_TAB_ID
+  ) {
+    await selectConnection(entry.connectionId);
+  }
+  if (
+    (connection.driver === "mysql" || connection.driver === "postgres") &&
+    entry.database &&
+    entry.database !== (activeDatabase.value ?? "")
+  ) {
+    await selectDatabase(entry.database);
+    if ((activeDatabase.value ?? "") !== entry.database) return;
+  }
+  if (
+    connection.driver === "postgres" &&
+    entry.schema &&
+    entry.schema !== (activeSchema.value ?? "")
+  ) {
+    await selectSchema(entry.schema);
+    if ((activeSchema.value ?? "") !== entry.schema) return;
+  }
+  const table = tables.value.find(
+    (item) => item.name === entry.name && item.kind === entry.kind,
+  );
+  if (!table) {
+    status.value = `对象不存在或不在当前库 / 模式：${entry.name}`;
+    return;
+  }
+  await openTableTabAt(table, "data");
+}
+
+function runHomeQuickAction(
+  action:
+    | "create-table"
+    | "er-diagram"
+    | "schema-sync"
+    | "data-sync"
+    | "import-data",
+): void {
+  if (action === "create-table") {
+    openCreateTable();
+    return;
+  }
+  if (action === "er-diagram") {
+    void openErDiagram();
+    return;
+  }
+  if (action === "schema-sync") {
+    syncOpen.value = true;
+    return;
+  }
+  if (action === "data-sync") {
+    dataSyncOpen.value = true;
+    return;
+  }
+  const table = activeTable.value;
+  if (table) {
+    openImportData(table);
+  } else {
+    status.value = "请先打开一个表标签";
+  }
+}
+
 function createTableTab(
   table: TableInfo,
   connectionId: string | null,
@@ -1752,6 +2127,12 @@ function neighborTabId(id: string): string | null {
 }
 
 async function activateWorkspaceTabById(id: string) {
+  if (id === HOME_TAB_ID) {
+    if (standaloneQueryWindow) return;
+    activeWorkspaceTabId.value = HOME_TAB_ID;
+    status.value = "主页";
+    return;
+  }
   const query = tabs.value.find((tab) => tab.id === id);
   if (query) {
     await showQueryTab(id);
@@ -1768,11 +2149,11 @@ async function activateWorkspaceTabById(id: string) {
 
 interface WorkspaceTabView {
   id: string;
-  kind: "query" | "table" | "er";
+  kind: "home" | "query" | "table" | "er";
   label: string;
   title: string;
   source: string;
-  icon: "code" | "table" | "diagram";
+  icon: "home" | "code" | "table" | "diagram";
   running: boolean;
   dirty: boolean;
   closable: boolean;
@@ -1780,7 +2161,23 @@ interface WorkspaceTabView {
 }
 
 const workspaceTabViews = computed<WorkspaceTabView[]>(() => {
-  const views: WorkspaceTabView[] = [];
+  // A standalone query window is bound to one query; it has no home page.
+  const views: WorkspaceTabView[] = standaloneQueryWindow
+    ? []
+    : [
+        {
+          id: HOME_TAB_ID,
+          kind: "home",
+          label: "主页",
+          title: "主页 · 最近连接、收藏与最近 SQL",
+          source: "",
+          icon: "home",
+          running: false,
+          dirty: false,
+          closable: false,
+          pinned: false,
+        },
+      ];
   for (const id of orderedTabIds.value) {
     const query = tabs.value.find((tab) => tab.id === id);
     if (query) {
@@ -1916,6 +2313,7 @@ function restoreQueryTabs(list: ConnectionConfig[]) {
       restored.push(tab);
     }
     if (!restored.length) return;
+    restoredQueryTabsFromStorage = true;
     tabs.value = restored;
     tabOrder.value = restored.map((tab) => tab.id);
     const active =
@@ -2401,6 +2799,9 @@ async function refreshConnections(selectId?: string) {
 }
 
 async function selectConnection(id: string) {
+  const wasHome = activeWorkspaceTabId.value === HOME_TAB_ID;
+  if (wasHome) activeWorkspaceTabId.value = "";
+  recordRecentConnectionUse(id);
   selectedId.value = id;
   activeDatabase.value = connectionDatabase(id);
   activeSchema.value = schemaByConnection[id] ?? null;
@@ -2410,8 +2811,12 @@ async function selectConnection(id: string) {
   const connection = connectionFor(id);
   if (connection?.driver === "redis") {
     redisWorkspaceOpen.value = true;
+    return;
   }
-  if (connection && connection.driver !== "redis" && tabs.value.length) {
+  if (connection?.driver === "mongodb") {
+    return;
+  }
+  if (connection && (wasHome || tabs.value.length)) {
     ensureTabForSource(true);
   }
 }
@@ -2580,8 +2985,17 @@ function locateActiveConnection() {
 }
 
 function insertAiSql(sql: string) {
-  const tab = activeTab.value;
+  const tab = aiTab.value;
   if (!tab) return;
+  const workspace =
+    aiTarget.value === "split"
+      ? splitQueryWorkspaceRef.value
+      : queryWorkspaceRef.value;
+  if (workspace?.insertAtCursor(sql)) {
+    tab.selectedSql = "";
+    status.value = "已将 AI 生成结果插入光标处（未执行）";
+    return;
+  }
   const base = tab.sql.trimEnd();
   tab.sql = base ? `${base}\n${sql}` : sql;
   tab.selectedSql = "";
@@ -2589,12 +3003,32 @@ function insertAiSql(sql: string) {
 }
 
 function replaceAiSql(sql: string) {
-  const tab = activeTab.value;
+  const tab = aiTab.value;
   if (!tab) return;
   const selected = tab.selectedSql.trim();
   tab.sql = selected ? tab.sql.replace(selected, sql) : sql;
   tab.selectedSql = "";
   status.value = "已用 AI 结果替换编辑器 SQL（未执行）";
+}
+
+/// Opens a follow-up SQL suggested by the result interpretation in a new
+/// query tab. The tab is not executed automatically.
+function openAiSqlInTab(sql: string) {
+  const source = aiTab.value;
+  if (!source || !sql.trim()) return;
+  const tab = createQueryTab(
+    source.connectionId,
+    source.database ?? null,
+    source.schema ?? null,
+  );
+  tab.title = "AI 建议";
+  tab.sql = sql;
+  tabs.value.push(tab);
+  tabOrder.value.push(tab.id);
+  activeTabId.value = tab.id;
+  activeWorkspaceTabId.value = tab.id;
+  aiSqlOpen.value = false;
+  status.value = "已在新查询标签打开 AI 建议 SQL（未执行）";
 }
 
 function openDatasetFromDialog(dataset: SavedDataset) {
@@ -2719,13 +3153,34 @@ async function saveQueryTab(
       return false;
     }
   }
-  const contents = tab.sql;
+  let contents = tab.sql;
+  let formatNote = "";
+  const formatOptions = loadFormatOptions();
+  if (formatOptions.formatOnSave && contents.trim()) {
+    const guard = formatGuard(contents);
+    if (guard) {
+      formatNote = `未格式化：${guard}`;
+    } else {
+      try {
+        contents = await formatSqlText(
+          contents,
+          formatDialect(driverForConnection(tab.connectionId)),
+          formatOptions,
+        );
+        tab.sql = contents;
+      } catch (reason) {
+        formatNote = `格式化失败，已保存原文：${String(reason)}`;
+      }
+    }
+  }
   try {
     await api.writeTextFile(path, contents);
     tab.filePath = path;
     tab.savedSql = contents;
     tab.title = fileNameFromPath(path);
-    status.value = `已保存：${tab.title}`;
+    status.value = formatNote
+      ? `已保存：${tab.title}（${formatNote}）`
+      : `已保存：${tab.title}`;
     return true;
   } catch (reason) {
     status.value = String(reason);
@@ -3091,6 +3546,7 @@ function closeErTab(id: string) {
 }
 
 function closeWorkspaceTab(id: string) {
+  if (id === HOME_TAB_ID) return;
   if (tabs.value.some((tab) => tab.id === id)) {
     closeQueryTab(id);
     return;
@@ -3626,7 +4082,15 @@ async function openTableTabAt(
     tableTabs.value.push(tab);
     tabOrder.value.push(tab.id);
   }
-  await selectTableTab(tab);
+  if (await selectTableTab(tab)) {
+    recordRecentObjectUse(
+      connectionId,
+      database,
+      schema,
+      table.kind,
+      table.name,
+    );
+  }
 }
 
 function openTable(table: TableInfo) {
@@ -4337,6 +4801,10 @@ async function loadHistory(force = false) {
 }
 
 watch(viewMode, (mode) => {
+  if (mode === "home") {
+    void loadHistory(true);
+    return;
+  }
   if (mode === "empty" && connectionsLoaded.value && !isRedisConnection.value && !isMongoConnection.value) {
     void loadHistory(true);
   }
@@ -5366,7 +5834,7 @@ function onWindowMouseDown(event: MouseEvent) {
 }
 
 function cycleQueryTab(direction: number) {
-  const order = orderedTabIds.value;
+  const order = workspaceTabViews.value.map((view) => view.id);
   if (order.length < 2) return;
   const index = order.indexOf(activeWorkspaceTabId.value);
   const next = order[(index + direction + order.length) % order.length];
@@ -5839,6 +6307,7 @@ async function reopenTableTab(tab: TableTab, tableName: string) {
 }
 
 function openTabMenu(event: MouseEvent, tabId: string) {
+  if (tabId === HOME_TAB_ID) return;
   tabMenu.value = {
     x: Math.max(8, Math.min(event.clientX, window.innerWidth - 230)),
     y: Math.max(8, Math.min(event.clientY, window.innerHeight - 260)),
@@ -5970,6 +6439,7 @@ function startTabDrag(event: DragEvent, id: string) {
 }
 
 function markTabDragOver(event: DragEvent, id: string) {
+  if (id === HOME_TAB_ID) return;
   if (!dragTabId.value || dragTabId.value === id) return;
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
@@ -7260,20 +7730,32 @@ const paletteTabs = computed<PaletteItem[]>(() =>
     id: view.id,
     kind: "tab",
     label: view.label,
-    detail: view.running ? `${view.source} · 执行中` : view.source,
+    detail:
+      view.kind === "home"
+        ? "最近连接、收藏与最近 SQL"
+        : view.running
+          ? `${view.source} · 执行中`
+          : view.source,
     badge:
-      view.kind === "query"
-        ? "查询"
-        : view.kind === "er"
-          ? "ER"
-          : "表",
+      view.kind === "home"
+        ? "主页"
+        : view.kind === "query"
+          ? "查询"
+          : view.kind === "er"
+            ? "ER"
+            : "表",
     icon:
-      view.kind === "query"
-        ? "code"
-        : view.kind === "er"
-          ? "diagram"
-          : "table",
-    keywords: [view.title, view.source],
+      view.kind === "home"
+        ? "home"
+        : view.kind === "query"
+          ? "code"
+          : view.kind === "er"
+            ? "diagram"
+            : "table",
+    keywords:
+      view.kind === "home"
+        ? ["主页", "首页", "home", "最近", "收藏"]
+        : [view.title, view.source],
     run: () => void activateWorkspaceTabById(view.id),
   })),
 );
@@ -7693,6 +8175,10 @@ onMounted(async () => {
     status.value = String(reason);
   }
 
+  if (!standaloneQueryWindow && !restoredQueryTabsFromStorage) {
+    activeWorkspaceTabId.value = HOME_TAB_ID;
+  }
+
   if (
     connections.value.length &&
     viewMode.value === "empty" &&
@@ -7751,6 +8237,16 @@ onBeforeUnmount(() => {
   >
     <header class="titlebar">
       <AppMenuBar :menus="appMenus" />
+      <button
+        v-if="!standaloneQueryWindow"
+        class="toolbar-action home-button"
+        :class="{ active: viewMode === 'home' }"
+        title="主页"
+        aria-label="主页"
+        @click="openHome"
+      >
+        <Icon name="home" :size="14" />
+      </button>
       <span class="titlebar-spacer" data-tauri-drag-region></span>
 
       <button
@@ -8002,6 +8498,34 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="connection-actions">
                   <button
+                    class="mini-action star-action"
+                    :class="{
+                      active: isFavoriteConnection(connection.id),
+                    }"
+                    :title="
+                      isFavoriteConnection(connection.id)
+                        ? '取消收藏'
+                        : '收藏连接'
+                    "
+                    :aria-label="
+                      isFavoriteConnection(connection.id)
+                        ? '取消收藏'
+                        : '收藏连接'
+                    "
+                    @click.stop="
+                      toggleFavoriteConnectionById(connection.id)
+                    "
+                  >
+                    <Icon
+                      :name="
+                        isFavoriteConnection(connection.id)
+                          ? 'star-filled'
+                          : 'star'
+                      "
+                      :size="12"
+                    />
+                  </button>
+                  <button
                     class="mini-action"
                     title="编辑连接"
                     @click.stop="openEditConnection(connection)"
@@ -8072,7 +8596,27 @@ onBeforeUnmount(() => {
 
       <section class="main">
         <div v-if="isRedisConnection" class="workspace-tabs">
-          <div v-if="redisWorkspaceOpen" class="workspace-tab active redis-tab">
+          <div
+            class="workspace-tab home-tab"
+            :class="{ active: activeWorkspaceTabId === HOME_TAB_ID }"
+            role="tab"
+            tabindex="0"
+            title="主页"
+            @click="activateWorkspaceTabById(HOME_TAB_ID)"
+            @keydown.enter="activateWorkspaceTabById(HOME_TAB_ID)"
+          >
+            <Icon name="home" :size="14" />
+            <span class="tab-label">主页</span>
+          </div>
+          <div
+            v-if="redisWorkspaceOpen"
+            class="workspace-tab redis-tab"
+            :class="{ active: activeWorkspaceTabId !== HOME_TAB_ID }"
+            role="tab"
+            tabindex="0"
+            @click="leaveHomeForWorkspace"
+            @keydown.enter="leaveHomeForWorkspace"
+          >
             <Icon name="database" :size="14" />
             <span class="tab-label">Redis</span>
             <span v-if="selected" class="hint">{{ selected.name }}</span>
@@ -8095,7 +8639,26 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <div v-else-if="isMongoConnection" class="workspace-tabs">
-          <div class="workspace-tab active redis-tab mongo-tab">
+          <div
+            class="workspace-tab home-tab"
+            :class="{ active: activeWorkspaceTabId === HOME_TAB_ID }"
+            role="tab"
+            tabindex="0"
+            title="主页"
+            @click="activateWorkspaceTabById(HOME_TAB_ID)"
+            @keydown.enter="activateWorkspaceTabById(HOME_TAB_ID)"
+          >
+            <Icon name="home" :size="14" />
+            <span class="tab-label">主页</span>
+          </div>
+          <div
+            class="workspace-tab redis-tab mongo-tab"
+            :class="{ active: activeWorkspaceTabId !== HOME_TAB_ID }"
+            role="tab"
+            tabindex="0"
+            @click="leaveHomeForWorkspace"
+            @keydown.enter="leaveHomeForWorkspace"
+          >
             <Icon name="database" :size="14" />
             <span class="tab-label">MongoDB</span>
             <span v-if="selected" class="hint">
@@ -8103,13 +8666,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
         </div>
-        <div v-else-if="connections.length" class="workspace-tabs">
-          <span
-            v-if="!workspaceTabViews.length"
-            class="workspace-start-label"
-          >
-            主工作区
-          </span>
+        <div v-else class="workspace-tabs">
           <button
             v-if="tabScrollLeft"
             class="tab-scroll"
@@ -8140,7 +8697,7 @@ onBeforeUnmount(() => {
             }"
             role="tab"
             tabindex="0"
-            draggable="true"
+            :draggable="view.kind !== 'home'"
             :title="view.title"
             @dragstart="startTabDrag($event, view.id)"
             @dragover="markTabDragOver($event, view.id)"
@@ -8305,6 +8862,10 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="workspace">
+          <div
+            v-show="viewMode !== 'home'"
+            class="workspace-main"
+          >
           <WorkspaceStart
             v-if="connectionsLoaded && !connections.length"
             :connections-count="0"
@@ -8477,7 +9038,10 @@ onBeforeUnmount(() => {
             @update:script-continue-on-error="setScriptContinueOnError"
             @update:script-wrap-in-transaction="setScriptWrapInTransaction"
             @open-datasets="datasetsOpen = true"
-            @open-ai="aiSqlOpen = true"
+            @open-ai="openAiForTarget('main')"
+            @interpret-ai="openAiForTarget('main', 'interpret')"
+            @diagnose-ai="openAiForTarget('main', 'fix')"
+            @analyze-plan="openAiForTarget('main', 'optimize')"
             @explain="explainQuery"
             @navigate="handleSqlNavigate"
             @show-explain="setExplainView"
@@ -8701,7 +9265,10 @@ onBeforeUnmount(() => {
                     @update:script-continue-on-error="setScriptContinueOnError"
                     @update:script-wrap-in-transaction="setScriptWrapInTransaction"
                     @open-datasets="datasetsOpen = true"
-                    @open-ai="aiSqlOpen = true"
+                    @open-ai="openAiForTarget('split')"
+                    @interpret-ai="openAiForTarget('split', 'interpret')"
+                    @diagnose-ai="openAiForTarget('split', 'fix')"
+                    @analyze-plan="openAiForTarget('split', 'optimize')"
                     @explain="explainSplitQuery"
                     @navigate="handleSplitSqlNavigate"
                     @show-explain="setSplitExplainView"
@@ -8762,9 +9329,49 @@ onBeforeUnmount(() => {
             </aside>
           </template>
           </template>
+          </div>
+
+          <WorkspaceStart
+            v-if="viewMode === 'home' && !connections.length"
+            :connections-count="0"
+            :selected="null"
+            :target="''"
+            :scope="''"
+            :connection-status="connectionStatus"
+            :connection-status-label="connectionStatusLabel"
+            :tables="[]"
+            :tables-loading="false"
+            :history="[]"
+            :history-loading="false"
+            :command-key="commandKeyLabel"
+            @new-connection="openNewConnection"
+          />
+          <HomeView
+            v-else
+            v-show="viewMode === 'home'"
+            :selected="selected"
+            :selected-id="selectedId"
+            :connection-status="connectionStatus"
+            :connection-status-label="connectionStatusLabel"
+            :connections-count="connections.length"
+            :recent-connections="homeRecentConnections"
+            :favorite-connections="homeFavoriteConnections"
+            :recent-objects="homeRecentObjects"
+            :history="historyEntries"
+            :history-loading="historyLoading"
+            :command-key="commandKeyLabel"
+            :active-table="activeTable"
+            @new-connection="openNewConnection"
+            @new-query="homeNewQuery"
+            @select-connection="selectConnection"
+            @toggle-favorite="toggleFavoriteConnectionById"
+            @select-history="openHistoryFromHome"
+            @open-object="openRecentObjectFromHome"
+            @quick-action="runHomeQuickAction"
+          />
 
           <ResizeHandle
-            v-if="viewMode !== 'empty' && historyOpen && !isRedisConnection && !isMongoConnection"
+            v-if="viewMode !== 'empty' && connections.length > 0 && historyOpen && !isRedisConnection && !isMongoConnection"
             class="resize-handle-right"
             orientation="vertical"
             invert
@@ -8776,7 +9383,7 @@ onBeforeUnmount(() => {
             @reset="layout.rightWidth = 320"
           />
           <HistoryPanel
-            v-if="viewMode !== 'empty' && !isRedisConnection && !isMongoConnection"
+            v-if="viewMode !== 'empty' && connections.length > 0 && !isRedisConnection && !isMongoConnection"
             :open="historyOpen"
             :entries="historyEntries"
             :loading="historyLoading"
@@ -9219,16 +9826,25 @@ onBeforeUnmount(() => {
 
     <AiSqlDialog
       :open="aiSqlOpen"
-      :sql="activeTab?.sql ?? ''"
-      :selected-sql="activeTab?.selectedSql ?? ''"
-      :driver="driverForConnection(activeTab?.connectionId ?? null)"
-      :database="activeTab?.database ?? null"
-      :schema="activeTab?.schema ?? null"
+      :sql="aiTab?.sql ?? ''"
+      :selected-sql="aiTab?.selectedSql ?? ''"
+      :driver="driverForConnection(aiTab?.connectionId ?? null)"
+      :database="aiTab?.database ?? null"
+      :schema="aiTab?.schema ?? null"
       :schema-context="aiSchemaContext"
-      :error="activeTab?.error ?? queryError"
+      :result-summary="aiResultSummary"
+      :explain-context="aiExplainContext"
+      :tables="completionTables"
+      :session-key="aiSessionKey"
+      :error="aiTab?.error ?? null"
+      :initial-mode="aiInitialMode"
+      :sample-rows="aiSample?.text ?? ''"
+      :sample-row-count="aiSample?.rowCount ?? 0"
+      :sample-masked-count="aiSample?.maskedCount ?? 0"
       @close="aiSqlOpen = false"
       @insert="insertAiSql"
       @replace="replaceAiSql"
+      @open-sql="openAiSqlInTab"
       @open-settings="settingsOpen = true"
     />
 

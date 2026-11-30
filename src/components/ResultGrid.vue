@@ -11,11 +11,27 @@ import {
 import CellValueDialog from "./CellValueDialog.vue";
 import ColumnFormatDialog from "./ColumnFormatDialog.vue";
 import ColumnVisibilityPanel from "./ColumnVisibilityPanel.vue";
+import CopyExtractorDialog from "./CopyExtractorDialog.vue";
 import GridFindBar from "./GridFindBar.vue";
 import Icon from "./Icon.vue";
 import ResultFilterBar from "./ResultFilterBar.vue";
 import RowDetailPanel from "./RowDetailPanel.vue";
-import { writeClipboard as copyToClipboard } from "../lib/clipboard";
+import {
+  writeClipboard as copyToClipboard,
+  writeClipboardHtml,
+} from "../lib/clipboard";
+import {
+  COPY_EXTRACTOR_IDS,
+  buildCopyResult,
+  copyExtractorLabel,
+  loadCopyExtractorSettings,
+  resolveCopyExtractor,
+  type CopyExtractorId,
+  type CopyExtractorSettings,
+  type CopyInput,
+  type CopyPreference,
+  type CopyResult,
+} from "../lib/copy-extractor";
 import {
   formatColumnKeys,
   formatDisplayValue,
@@ -52,6 +68,7 @@ import {
   isFilterConditionActive,
   type ResultFilterCondition,
 } from "../lib/result-filter";
+import type { AiFilterCondition } from "../lib/ai-filter";
 import {
   countMatchRows,
   findGridMatches,
@@ -62,7 +79,7 @@ import {
 import { columnNameIssue, type ResultExportSnapshot } from "../lib/result-export";
 import { useVirtualRows } from "../lib/virtual-rows";
 import { buildRowJson } from "../lib/row-copy";
-import type { QueryResult, RowDetailField } from "../lib/types";
+import type { Driver, QueryResult, RowDetailField } from "../lib/types";
 
 interface CellMenu {
   x: number;
@@ -87,6 +104,7 @@ const props = defineProps<{
   result: QueryResult | null;
   running: boolean;
   formats?: ColumnFormatEntry[];
+  driver?: Driver;
 }>();
 
 const emit = defineEmits<{
@@ -106,6 +124,16 @@ const emit = defineEmits<{
 
 const columnWidths = reactive<Record<number, number>>({});
 const defaultWidths = ref<number[]>([]);
+const copySettings = ref<CopyExtractorSettings>(
+  loadCopyExtractorSettings(),
+);
+const copyDialog = ref<{
+  mode: "configure" | "advanced";
+  input: CopyInput;
+  initialExtractor?: CopyPreference;
+} | null>(null);
+const copySubmenuOpen = ref(false);
+const copyMenuFormats: CopyExtractorId[] = [...COPY_EXTRACTOR_IDS];
 const cellMenu = ref<CellMenu | null>(null);
 const headerMenu = ref<HeaderMenu | null>(null);
 const formatDialog = ref<{ colIndex: number } | null>(null);
@@ -496,6 +524,32 @@ function removeFilterCondition(index: number) {
 
 function clearFilter() {
   filterConditions.value = [];
+}
+
+/// Replaces the local filter with conditions generated from natural language.
+/// The columns were already validated by `parseAiFilterResponse`; this only
+/// maps names to the current result indexes.
+function applyAiFilter(conditions: AiFilterCondition[]) {
+  if (!props.result) return;
+  const mapped: ResultFilterCondition[] = [];
+  for (const condition of conditions) {
+    const columnIndex = props.result.columns.indexOf(condition.column);
+    if (columnIndex < 0) continue;
+    filterSequence += 1;
+    mapped.push({
+      id: filterSequence,
+      columnIndex,
+      operator: condition.operator as ResultFilterCondition["operator"],
+      value: condition.value,
+    });
+  }
+  if (!mapped.length) {
+    flashToast("AI 条件与当前结果列不匹配，未应用");
+    return;
+  }
+  filterConditions.value = mapped.slice(0, RESULT_FILTER_LIMIT);
+  filterOpen.value = true;
+  flashToast(`已应用 ${mapped.length} 个 AI 筛选条件（仅本地筛选）`);
 }
 
 function toggleFilter() {
@@ -1356,6 +1410,7 @@ function openHeaderMenu(event: MouseEvent, colIndex: number) {
 function closeMenus() {
   cellMenu.value = null;
   headerMenu.value = null;
+  copySubmenuOpen.value = false;
 }
 
 function hideColumn() {
@@ -1595,6 +1650,85 @@ function copyAll() {
   void writeClipboard([header, ...body].join("\n"), "已复制全部结果");
 }
 
+/// Snapshot of the current selection (or all visible rows when nothing is
+/// selected) for the copy-extractor formats. Only data already in memory.
+function copyInputFromGrid(): CopyInput | null {
+  const indexes = selectionVisibleColumns.value.length
+    ? selectionVisibleColumns.value
+    : visibleColumns.value.map((column) => column.index);
+  const range = selectionRowRange.value;
+  const rowsSource = range
+    ? sortedRows.value.slice(range[0], range[1] + 1)
+    : sortedRows.value;
+  if (!indexes.length || !rowsSource.length) return null;
+  return {
+    extractor: "raw",
+    driver: props.driver ?? "sqlite",
+    columns: indexes.map((index) => ({
+      name: props.result?.columns[index] ?? "",
+    })),
+    rows: rowsSource.map((row) =>
+      indexes.map((index) => row[index] ?? null),
+    ),
+    selectionKind: indexes.length === 1 ? "columns" : "cells",
+    options: copySettings.value.options,
+  };
+}
+
+async function writeCopyResult(result: CopyResult, label: string) {
+  if (result.html) {
+    await writeClipboardHtml(result.html, result.text);
+  } else {
+    await copyToClipboard(result.text);
+  }
+  flashToast(`已复制 ${result.rowCount} 行 · ${label}`);
+}
+
+async function copyWithFormat(preference: CopyPreference) {
+  const input = copyInputFromGrid();
+  if (!input) {
+    flashToast("当前没有可复制的数据");
+    return;
+  }
+  closeMenus();
+  try {
+    const extractor = resolveCopyExtractor(preference, input);
+    const result = buildCopyResult({ ...input, extractor });
+    await writeCopyResult(result, copyExtractorLabel(extractor));
+  } catch (reason) {
+    flashToast(String(reason));
+  }
+}
+
+function openCopyDialog(mode: "configure" | "advanced") {
+  const input = copyInputFromGrid();
+  if (!input) {
+    flashToast("当前没有可复制的数据");
+    closeMenus();
+    return;
+  }
+  copyDialog.value = {
+    mode,
+    input,
+    initialExtractor: copySettings.value.preference,
+  };
+  closeMenus();
+}
+
+async function handleCopyFromDialog(result: CopyResult) {
+  try {
+    await writeCopyResult(result, "高级复制");
+  } catch (reason) {
+    flashToast(String(reason));
+  }
+  copyDialog.value = null;
+}
+
+function handleCopySettingsSaved() {
+  copySettings.value = loadCopyExtractorSettings();
+  flashToast("复制默认格式已保存");
+}
+
 watch(
   () => props.result,
   (result) => {
@@ -1667,6 +1801,7 @@ defineExpose({
   openFilter,
   clearSelection,
   getChartData: buildChartData,
+  openCopyDialog,
 });
 
 onMounted(() => {
@@ -1700,6 +1835,7 @@ onBeforeUnmount(() => {
       @remove="removeFilterCondition"
       @clear="clearFilter"
       @close="filterOpen = false"
+      @ai-conditions="applyAiFilter"
     />
     <GridFindBar
       v-if="findOpen"
@@ -1777,6 +1913,7 @@ onBeforeUnmount(() => {
           :key="column.index"
           :style="{ width: columnWidth(column.index) + 'px' }"
         />
+        <col />
       </colgroup>
       <thead>
         <tr>
@@ -1849,6 +1986,11 @@ onBeforeUnmount(() => {
               @click.stop
             ></span>
           </th>
+          <th
+            class="result-grid-filler"
+            aria-hidden="true"
+            tabindex="-1"
+          ></th>
         </tr>
       </thead>
       <tbody>
@@ -1858,7 +2000,7 @@ onBeforeUnmount(() => {
           aria-hidden="true"
         >
           <td
-            :colspan="visibleColumns.length + 1"
+            :colspan="visibleColumns.length + 2"
             :style="{ height: `${virtualPaddingTop}px` }"
           ></td>
         </tr>
@@ -1917,6 +2059,10 @@ onBeforeUnmount(() => {
               {{ formatCellForColumn(entry.row[column.index], column.index) }}
             </template>
           </td>
+          <td
+            class="result-grid-filler"
+            aria-hidden="true"
+          ></td>
         </tr>
         <tr
           v-if="virtualEnabled && virtualPaddingBottom > 0"
@@ -1924,7 +2070,7 @@ onBeforeUnmount(() => {
           aria-hidden="true"
         >
           <td
-            :colspan="visibleColumns.length + 1"
+            :colspan="visibleColumns.length + 2"
             :style="{ height: `${virtualPaddingBottom}px` }"
           ></td>
         </tr>
@@ -2007,6 +2153,48 @@ onBeforeUnmount(() => {
         <Icon name="copy" :size="14" />
         复制为 JSON
       </button>
+      <div
+        class="context-submenu-host"
+        @mouseenter="copySubmenuOpen = true"
+        @mouseleave="copySubmenuOpen = false"
+      >
+        <button
+          class="context-menu-item"
+          :disabled="!sortedRows.length"
+          @click.stop="copySubmenuOpen = !copySubmenuOpen"
+        >
+          <Icon name="copy" :size="14" />
+          <span>复制为</span>
+          <span class="context-menu-shortcut">▸</span>
+        </button>
+        <div
+          v-if="copySubmenuOpen"
+          class="context-menu context-submenu copy-format-submenu"
+          role="menu"
+        >
+          <button
+            v-for="id in copyMenuFormats"
+            :key="id"
+            class="context-menu-item"
+            @click="copyWithFormat(id)"
+          >
+            {{ copyExtractorLabel(id) }}
+          </button>
+          <div class="context-separator"></div>
+          <button
+            class="context-menu-item"
+            @click="openCopyDialog('advanced')"
+          >
+            高级复制…
+          </button>
+          <button
+            class="context-menu-item"
+            @click="openCopyDialog('configure')"
+          >
+            配置数据提取器…
+          </button>
+        </div>
+      </div>
       <div class="context-separator"></div>
       <button class="context-menu-item" @click="copyAll">
         <Icon name="copy" :size="14" />
@@ -2213,6 +2401,13 @@ onBeforeUnmount(() => {
         复制选区
       </button>
       <button
+        class="button ghost compact"
+        title="按格式复制当前选区（CSV / JSON / Markdown / HTML / SQL 等）"
+        @click="openCopyDialog('advanced')"
+      >
+        复制为…
+      </button>
+      <button
         class="icon-button"
         title="清空选区（Esc）"
         aria-label="清空选区"
@@ -2237,6 +2432,15 @@ onBeforeUnmount(() => {
       @view-value="viewDetailValue"
       @copy-value="copyDetailValue"
       @copy-row-json="copyDetailRowJson"
+    />
+    <CopyExtractorDialog
+      :open="Boolean(copyDialog)"
+      :mode="copyDialog?.mode ?? 'advanced'"
+      :input="copyDialog?.input ?? null"
+      :initial-extractor="copyDialog?.initialExtractor"
+      @close="copyDialog = null"
+      @copy="handleCopyFromDialog"
+      @saved="handleCopySettingsSaved"
     />
   </div>
 </template>

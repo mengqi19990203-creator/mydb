@@ -40,7 +40,10 @@ type IconName =
   | "sync"
   | "target"
   | "collapse"
-  | "external";
+  | "external"
+  | "home"
+  | "star"
+  | "star-filled";
 
 defineProps<{
   name: IconName;
@@ -217,6 +220,20 @@ defineProps<{
     <template v-else-if="name === 'external'">
       <path d="M14 4h6v6M20 4l-9 9" />
       <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
+    </template>
+    <template v-else-if="name === 'home'">
+      <path d="M4 11.5 12 4l8 7.5" />
+      <path d="M6.5 10v9.5h11V10" />
+      <path d="M10 19.5v-5h4v5" />
+    </template>
+    <template v-else-if="name === 'star'">
+      <path d="m12 3.8 2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8Z" />
+    </template>
+    <template v-else-if="name === 'star-filled'">
+      <path
+        d="m12 3.8 2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8Z"
+        fill="currentColor"
+      />
     </template>
   </svg>
 </template>

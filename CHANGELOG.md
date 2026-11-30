@@ -4,6 +4,54 @@
 
 ## [Unreleased]
 
+- **开发流程**：新增仓库级 `CLAUDE.md`，约定每次改动（含 VS Code 扩展里的 Claude 会话）完成即写入本文件 `[Unreleased]`，并在「合并代码」前核对覆盖本次全部改动；解决跨入口改动只在合并时补记、容易遗漏的问题。版本号规则不变，普通提交仍不提升版本。
+
+### 新增
+
+- **主页工作台（B-26）**：统一标签栏最左侧新增固定、不可关闭的「主页」标签；应用启动时若没有可恢复的查询标签则默认打开主页，有恢复标签时仍激活恢复标签。标题栏新增主页按钮，命令面板标签组与 `Ctrl+Tab` 循环均包含主页；主页与工作区用 `v-show` 并存，切换时不会重建 SQL 编辑器、表数据或结果状态。主页覆盖零标签 / 查询 / 表 / ER / Redis / MongoDB 场景，Redis 与 MongoDB 的标签栏也显示主页标签；没有任何连接时复用现有欢迎卡与新建连接入口，独立查询窗口不显示主页。
+- **主页内容**：最近连接（最近选择的 5 个，显示驱动、地址与当前连接状态，点击切换连接并打开查询标签）、收藏连接（卡片星标切换）、最近 SQL（执行历史前 5 条，点击打开对应连接并只回填 SQL、不自动执行）、最近对象（最近打开的 8 个表 / 视图，点击前校验连接与对象是否仍存在）、快捷动作（新建表、ER 图、结构同步、数据同步、导入数据，按当前连接类型、只读状态与表标签可用性禁用并提示原因）。
+- **首页本地持久化**：最近连接、收藏连接、最近对象分别写入 `mydb.recentConnections.v1`、`mydb.favoriteConnections.v1`、`mydb.recentObjects.v1`；损坏数据回退空列表，已删除连接与失效对象在展示时隐藏。
+- **AI 流式输出与停止**：AI 助手改为 SSE 流式输出（Claude / OpenAI 兼容 / Ollama），逐字显示；生成中可「停止生成」，取消后保留已输出内容；返回 token 用量（供应商提供时）。流式不可用的 OpenAI 兼容服务可在设置中关闭流式，或自动按 JSON 响应回退解析。
+- **AI 模型与参数设置**：设置中心新增温度、最大输出 tokens、请求超时与流式开关；新增「获取模型」按钮，从 Claude `/v1/models`、OpenAI 兼容 `/models`、Ollama `/api/tags` 拉取模型列表并可选择，仍支持手动输入。
+- **AI 上下文选择与发送预览**：AI 对话框可选择附带当前库表结构或单张表结构、当前结果统计（按当前筛选 / 排序 / 可见列，仅聚合，不含数据行）、执行计划、当前错误；新增「查看发送内容」，在请求前显示将发送的 system / user 文本与字符数。
+- **AI 插入与替换安全**：SQL 生成结果改为插入到编辑器光标处（自动补换行），不再固定追加到末尾；替换前显示按行 diff 预览，确认后才修改编辑器；生成 SQL 自动运行本地 G-05 静态检查，列出未知表 / 字段、未闭合符号与危险语句等问题，不阻塞插入。
+- **AI 会话与模板**：AI 对话按标签 / 连接 / 库保存在本机 localStorage（最多 20 个会话 × 20 轮，重启保留，可在对话框清空）；新增按模式变化的常用提示模板；AI 回复按代码块渲染，SQL / 命令块可单独复制。
+- **高级复制（P0-1）**：查询结果与表数据的右键菜单新增「复制为」子菜单，工具栏新增「复制为…」；支持原始值、TSV / CSV（含表头）、竖线分隔、自定义分隔值、JSON 数组 / JSON Lines / Pretty JSON、单行分隔值、SQL IN / INSERT / UPDATE / DELETE / DELETE+INSERT / SELECT / WHERE、Markdown、HTML、XML、DbUnit 与 PHP 数组，共 **23 种格式**，与 DBX 格式清单一致。HTML 同时写入富文本表格与纯文本回退；SQL 按当前方言引用标识符，表数据自动带库 / 模式与主键；结果集没有表身份时可在复制对话框里填写目标表名。支持智能格式、列 / 行分隔符、NULL 文本、引号策略、表头大小写、公式防护、JSON 缩进与单列值数组等选项，配置保存在 `mydb.copyExtractor.v1`；复制只处理当前选区（5 万单元格 / 10 MB 上限），不查询数据库、不写历史、不执行 SQL。
+- **单元格详情增强（P0-2）**：值查看器改为「文本 / JSON / Hex / 图片 / HTML」多标签：JSON 树支持展开折叠、键值搜索、复制值与 JSON 路径；Hex 按 16 字节/行显示偏移、十六进制与 ASCII，并支持分页与复制当前页；文本支持 UTF-8 / UTF-16 / GBK / Windows-1252 解码、自动换行、字符与字节数；识别 `0x...` 十六进制、`data:image/*` 与图片魔数并预览图片；HTML 使用禁用脚本 / 表单 / 外链的沙箱 iframe 预览。表数据中的 BLOB 可按主键从数据库读取原始字节（最多预览 2 MB、下载最多 8 MB），支持 Hex / 图片 / 文本解码与二进制另存为；查询结果没有表身份时仍只显示占位并明确提示。SQLite 驱动已用单测覆盖偏移切片与文本读取，MySQL / PostgreSQL 实现已编译接入。
+- **SQL 格式化器对齐（P0-3）**：格式化设置扩展为关键字 / 函数 / 数据类型 / 标识符大小写、缩进宽度与风格、制表符、逻辑运算符换行、表达式宽度、语句间空行、密集运算符、分号前换行、保留注释与保存时格式化；新增表单 / JSON 双模式、方言预览、配置导入 / 导出 / 复制 / 恢复默认。配置升级为 `mydb.editor.format.v2` 并自动读取旧 v1；编辑器的格式化按当前连接方言调用 sql-formatter，保存 SQL 文件时可先格式化，失败或遇到 DELIMITER / 过程体 / 100 KB 上限时保留原文并提示。逗号位置、列表对齐、FROM 布局与自定义规则当前版本未支持，UI 中已明确标注。
+- **AI 结果解读（AI-01）**：查询结果工具栏新增「AI 解读」，自动附带当前筛选 / 排序 / 可见列的统计（含 Top 3 值和列质量标记，Top 值按基础规则脱敏）；对话框新增「解读结果」模式与「附带样本行」开关（前 20 行、仅可见列、默认关闭）。样本在发送前可在「查看发送内容」中预览，邮箱 / 手机号 / 15 位以上长 ID 替换为占位符；样本只随本次请求发送，不作为会话历史重复发送。解读建议的 SQL 可在新查询标签打开或插入光标，均不自动执行。
+- **AI 错误一键诊断（AI-03）**：查询错误条新增「AI 诊断」，Redis 命令错误、MongoDB 文档 / 聚合错误与 MongoDB 控制台命令错误旁新增「AI 诊断」；点击后以诊断 / 修复模式打开 AI 对话框并带上当前 SQL 或命令与错误信息，结果只读预览，不自动执行。
+- **AI 自然语言筛选（AI-02）**：查询结果筛选条、表数据筛选构建器和 MongoDB 文档筛选新增「AI 生成」输入；只发送列名 / 字段名与描述，不发送数据行；结果解析为最多 5 个 AND 条件或 MongoDB filter JSON，先填入现有筛选 UI，由用户确认后应用或手动查询；未知列、非法操作符和缺少值会拒绝并给出提示。
+- **执行计划 AI 分析（AI-04）**：执行计划工具栏新增「AI 分析」，以优化模式打开 AI 对话框并自动附带当前 SQL 与执行计划；提示词要求引用具体节点、成本与行数，只生成建议，不执行 DDL。
+- **建表设计器 AI（AI-05）**：新建表对话框新增「AI 描述建表」，按自然语言生成表名、字段、类型、主键 / 自增、默认值、注释、索引与外键，填入现有设计器并实时更新 DDL 预览；可再次描述在当前设计上迭代修改。标识符、类型、默认值和引用表都会校验，执行仍需手动点击。
+
+### 修复
+
+- **AI API Key 按供应商 + Base URL 分槽**：修复 0.13.0 单一 Key 槽位导致切换供应商后继续复用旧 Key、设置页误显示「已保存」的问题；每个供应商 / Base URL 独立保存与清除，Key 名称使用 Base URL 哈希以保持钥匙串账号简短。升级后旧版单槽 Key 不会自动复用，需要在设置中为当前供应商重新填写一次。
+- **AI 流式兼容性**：部分 OpenAI 兼容服务忽略 `stream: true` 并返回普通 JSON，现按 `Content-Type` 自动回退非流式解析，不再误报「返回空内容」。
+- **分屏 AI 归属**：从右侧分屏打开的 AI 使用分屏标签自己的 SQL、选区、结果与错误上下文；插入和替换落到分屏编辑器，不再误改左侧标签。
+- **结果集工具栏排版（FIX-01）**：修复查询结果出现后工具栏被挤压、按钮文字逐字竖排的问题；结果操作组改为按整按钮换行，按钮禁止收缩和文字换行，并收紧间距与紧凑内边距；折叠按钮移出可换行区域并固定在右侧，1280×800 窗口下可保持单行。
+- **结果集列宽**：查询结果表格不再把列拉伸到面板满宽，改为按列名与内容估算宽度（DBX 风格）；剩余宽度由填充列承接，表头与行分隔线仍延伸到面板右侧，不再出现表格截断感。仅当列总宽超过面板时才出现横向滚动，手动拖拽列宽后同样按新宽度显示。
+
+### 优化
+
+- **连接侧栏**：连接悬停操作区新增星标按钮，可收藏 / 取消收藏常用连接；收藏状态与首页「收藏连接」实时同步。
+- **右侧历史面板**：主页打开时仍可使用历史面板（`⌘/Ctrl+Y`），点击历史条目会回到对应查询标签。
+- **AI 设置与错误提示**：Key 状态按当前供应商 / Base URL 显示，切换后自动刷新；流式请求失败时提示可在设置中关闭流式后重试；对话记录与发送内容在本机保存 / 预览，明确不发送结果行。
+
+### 内部
+
+- 新增 `src/lib/home-workspace.ts`（最近连接 / 收藏 / 最近对象的校验、读写、去重与上限）与 `src/components/HomeView.vue`；`Icon.vue` 增加 `home`、`star`、`star-filled` 图标，`src/lib/command-palette.ts` 的图标类型加入 `home`；`styles.css` 增加主页卡片、快捷动作与 `workspace-main` 布局样式。
+- AI 后端新增 `ai_chat_stream`（SSE 解析、`Content-Type` 回退、watch 取消）、`ai_cancel` 与 `ai_list_models`，`AppState` 增加 `ai_cancels`，`reqwest` 启用 `stream`；前端新增 `src/lib/ai-session.ts`、`src/lib/ai-message.ts`、`src/lib/text-diff.ts`，`api.ts` 增加流式 / 取消 / 模型列表封装；`AiSqlDialog` 拆分主编辑器与分屏目标，`SqlEditor` 暴露光标插入。
+- 新增 `docs/PM-REQUIREMENTS-2026-11-30-batch8.md`（J-01～J-06 下一批需求，其中 AI 专项 J-05 已按当前 WIP 收窄）。
+- 新增 `docs/PM-REQUIREMENTS-2026-11-30-dbx-parity.md`（DBX 183 条功能全景、153 条缺口、路线 A + C1 推荐与 P0–P2 路线图）。
+- 新增 `src/lib/ai-result-context.ts`（结果摘要、样本行与脱敏）、`src/lib/ai-filter.ts`（筛选提示词、JSON 解析、列 / 操作符校验）、`src/lib/ai-json.ts`、`src/lib/ai-schema.ts`（建表 JSON 规范化与校验）与 `src/components/AiFilterPrompt.vue`；`AiSqlDialog` 增加解读模式、样本行开关与新标签打开建议 SQL，`ExplainPlanViewer` / `QueryWorkspace` / `RedisWorkspace` / `MongoWorkspace` / `FilterBuilderDialog` / `ResultGrid` / `CreateTableDialog` 接入对应入口。
+- 新增 `src/lib/copy-extractor.ts`（23 种复制格式、选项规范化与 localStorage 设置）与 `src/components/CopyExtractorDialog.vue`（格式选择、参数、预览、高级复制 / 配置）；`clipboard.ts` 增加 `writeClipboardHtml`，capability 增加 `clipboard-manager:allow-write-html`；`ResultGrid` 增加 driver 上下文并接入复制格式子菜单与对话框，`TableDataView` 复用同一套格式与对话框。
+- 新增 `src/lib/cell-detail.ts`（值分类、Hex 编码 / 解码、Data URI、图片魔数、沙箱 HTML 文档）、`src/components/JsonTree.vue`（递归 JSON 树、搜索、复制路径 / 值）与 `src/components/HexViewer.vue`（分页 Hex / ASCII）；重写 `CellValueDialog.vue` 为多标签详情视图，并接入后端原始字节读取与下载（见下一条）。
+- `sql-format.ts` 升级到 v2（方言映射、14 个格式化选项、配置 normalize / serialize / parse、v1 迁移与 `formatSqlText`）；`SqlEditor` 改用共享格式化函数并传递连接方言，`App.vue` 在保存 SQL 文件时按需格式化；`SqlFormatSettingsDialog` 重写为表单 / JSON / 预览 / 导入导出面板。
+- 新增 Tauri 命令 `read_cell_hex` / `write_binary_file`，`DatabaseDriver` 增加带默认实现的 `read_cell_hex`，MySQL / PostgreSQL / SQLite 分别按主键与偏移读取原始字节；前端 `api.ts` 增加封装，`CellValueDialog` 接收表数据行来源并按需读取，`TableDataView` 用原始行主键构造来源；新增 SQLite 驱动单测覆盖字节切片。
+- **文档**：`docs/BACKLOG.md` 新增「下一版修复计划」，登记 FIX-02 AI 对话框模式卡片 4+1 换行（P2）；FIX-01 结果集工具栏按钮竖排已在本轮修复并移入增补基线。
+
 ## [0.13.0] - 2026-11-27
 
 ### 重点
