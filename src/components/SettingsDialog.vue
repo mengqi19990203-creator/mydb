@@ -2,6 +2,7 @@
 import { onBeforeUnmount, ref, watch } from "vue";
 import AiSettingsSection from "./AiSettingsSection.vue";
 import Icon from "./Icon.vue";
+import * as api from "../lib/api";
 import {
   applyEditorFontSize,
   applyTheme,
@@ -33,6 +34,7 @@ const emit = defineEmits<{
   "open-format-settings": [];
   "run-mode-change": [mode: QueryRunMode];
   "auto-reconnect-change": [enabled: boolean];
+  "history-retention-change": [];
 }>();
 
 const theme = ref<ThemeMode>("dark");
@@ -40,7 +42,16 @@ const fontSize = ref(13);
 const dangerConfirm = ref(true);
 const runMode = ref<QueryRunMode>("statement");
 const autoReconnect = ref(true);
+const historyRetention = ref(1000);
+const historyError = ref("");
 const saved = ref(false);
+const historyRetentionOptions = [
+  { value: 200, label: "200 条" },
+  { value: 1000, label: "1000 条（默认）" },
+  { value: 5000, label: "5000 条" },
+  { value: 10000, label: "10000 条" },
+  { value: 0, label: "不限制" },
+];
 const themeOptions: { value: ThemeMode; label: string; hint: string }[] = [
   { value: "dark", label: "深色", hint: "当前默认" },
   { value: "light", label: "浅色", hint: "适合明亮环境" },
@@ -54,6 +65,27 @@ function load() {
   runMode.value = loadQueryRunMode();
   autoReconnect.value = loadAutoReconnect();
   saved.value = false;
+  historyError.value = "";
+  void loadHistoryRetention();
+}
+
+async function loadHistoryRetention() {
+  try {
+    historyRetention.value = await api.getHistoryRetentionLimit();
+  } catch (reason) {
+    historyError.value = String(reason);
+  }
+}
+
+async function changeHistoryRetention() {
+  historyError.value = "";
+  try {
+    await api.setHistoryRetentionLimit(historyRetention.value);
+    saved.value = true;
+    emit("history-retention-change");
+  } catch (reason) {
+    historyError.value = String(reason);
+  }
 }
 
 function selectTheme(value: ThemeMode) {
@@ -171,6 +203,34 @@ onBeforeUnmount(() => {
               打开格式化设置…
             </button>
           </div>
+        </section>
+
+        <section class="settings-section">
+          <h3>历史</h3>
+          <label class="settings-row">
+            <span>
+              查询历史保留条数
+              <small class="settings-hint">
+                超过上限时自动删除最旧的记录；不限制时历史文件可能持续增大
+              </small>
+            </span>
+            <select
+              v-model="historyRetention"
+              aria-label="查询历史保留条数"
+              @change="changeHistoryRetention"
+            >
+              <option
+                v-for="option in historyRetentionOptions"
+                :key="option.value"
+                :value="option.value"
+              >
+                {{ option.label }}
+              </option>
+            </select>
+          </label>
+          <p v-if="historyError" class="settings-error" role="alert">
+            {{ historyError }}
+          </p>
         </section>
 
         <section class="settings-section">
@@ -356,5 +416,11 @@ onBeforeUnmount(() => {
 .settings-about p {
   margin: 4px 0;
   font-size: 11px;
+}
+
+.settings-error {
+  margin: 4px 0 0;
+  color: var(--danger);
+  font-size: 10px;
 }
 </style>

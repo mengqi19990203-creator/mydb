@@ -18,7 +18,7 @@ const MAX_SCRIPT_BYTES: u64 = 100 * 1024 * 1024;
 const PREVIEW_LIMIT: usize = 50;
 const VIOLATION_LIMIT: usize = 20;
 
-fn preview_text(sql: &str) -> String {
+pub(crate) fn preview_text(sql: &str) -> String {
     let mut normalized = String::new();
     let mut pending_space = false;
     for character in sql.chars() {
@@ -54,14 +54,14 @@ fn statement_kind(sql: &str) -> &'static str {
     }
 }
 
-fn is_transaction_control(sql: &str) -> bool {
+pub(crate) fn is_transaction_control(sql: &str) -> bool {
     matches!(
         first_keyword(sql).to_ascii_lowercase().as_str(),
         "begin" | "start" | "commit" | "rollback" | "savepoint" | "release" | "end"
     )
 }
 
-fn read_script(path: &str) -> Result<(String, u64), String> {
+pub(crate) fn read_script(path: &str) -> Result<(String, u64), String> {
     let target = Path::new(path.trim());
     if path.trim().is_empty() {
         return Err("SQL 文件路径不能为空".to_string());

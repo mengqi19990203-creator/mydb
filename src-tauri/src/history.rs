@@ -1,10 +1,17 @@
+// Portions derived from DBX (Apache-2.0); modified for mydb.
+// Reference: crates/dbx-core/src/persistence/history.rs
+// (load_history_entries / clear_history_entries / delete_history_entry_by_id,
+// retention limit options) and src-tauri/src/commands/history.rs
+// (delete_history_entry ordering: persist before notifying the UI).
+
+use crate::settings;
+use crate::settings::AppSettings;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
-
-const MAX_ENTRIES: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +26,18 @@ pub struct HistoryEntry {
     pub error: Option<String>,
 }
 
+fn history_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn with_lock<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _guard = history_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    action()
+}
+
 fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -27,13 +46,12 @@ fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("history.json"))
 }
 
-pub fn load(app: &AppHandle) -> Result<Vec<HistoryEntry>, String> {
-    let path = history_path(app)?;
+fn load_file(path: &Path) -> Result<Vec<HistoryEntry>, String> {
     if !path.exists() {
         return Ok(Vec::new());
     }
 
-    let raw = fs::read_to_string(&path).map_err(|error| format!("读取执行历史失败: {error}"))?;
+    let raw = fs::read_to_string(path).map_err(|error| format!("读取执行历史失败: {error}"))?;
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -41,14 +59,103 @@ pub fn load(app: &AppHandle) -> Result<Vec<HistoryEntry>, String> {
     serde_json::from_str(&raw).map_err(|error| format!("解析执行历史失败: {error}"))
 }
 
-pub fn clear(app: &AppHandle) -> Result<(), String> {
-    let path = history_path(app)?;
-    if path.exists() {
-        fs::remove_file(&path).map_err(|error| format!("清空执行历史失败: {error}"))?;
-    }
-    Ok(())
+fn save_file(path: &Path, entries: &[HistoryEntry]) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(entries)
+        .map_err(|error| format!("序列化执行历史失败: {error}"))?;
+    settings::write_json_atomic(path, &raw, "执行历史")
 }
 
+fn trim_entries(entries: &mut Vec<HistoryEntry>, limit: usize) {
+    if limit > 0 && entries.len() > limit {
+        entries.truncate(limit);
+    }
+}
+
+pub fn load(app: &AppHandle) -> Result<Vec<HistoryEntry>, String> {
+    load_file(&history_path(app)?)
+}
+
+pub fn retention_limit(app: &AppHandle) -> usize {
+    settings::load(app).history_retention_limit
+}
+
+pub fn clear(app: &AppHandle) -> Result<(), String> {
+    clear_at(&history_path(app)?)
+}
+
+fn clear_at(path: &Path) -> Result<(), String> {
+    with_lock(|| {
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| format!("清空执行历史失败: {error}"))?;
+        }
+        Ok(())
+    })
+}
+
+pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
+    delete_at(&history_path(app)?, id)
+}
+
+fn delete_at(path: &Path, id: &str) -> Result<(), String> {
+    with_lock(|| {
+        let mut entries = load_file(path)?;
+        let before = entries.len();
+        entries.retain(|entry| entry.id != id);
+        if entries.len() == before {
+            return Ok(());
+        }
+        save_file(path, &entries)
+    })
+}
+
+pub fn clear_for_connection(app: &AppHandle, connection_id: &str) -> Result<(), String> {
+    clear_for_connection_at(&history_path(app)?, connection_id)
+}
+
+fn clear_for_connection_at(path: &Path, connection_id: &str) -> Result<(), String> {
+    with_lock(|| {
+        let mut entries = load_file(path)?;
+        let before = entries.len();
+        entries.retain(|entry| entry.connection_id != connection_id);
+        if entries.len() == before {
+            return Ok(());
+        }
+        save_file(path, &entries)
+    })
+}
+
+pub fn set_retention_limit(app: &AppHandle, limit: usize) -> Result<(), String> {
+    let settings_path = settings::settings_path(app)?;
+    let history_path = history_path(app)?;
+    set_retention_limit_at(&settings_path, &history_path, limit)
+}
+
+fn set_retention_limit_at(
+    settings_path: &Path,
+    history_path: &Path,
+    limit: usize,
+) -> Result<(), String> {
+    if !settings::is_valid_history_retention(limit) {
+        return Err(format!("不支持的历史保留条数：{limit}"));
+    }
+    settings::save_at(
+        settings_path,
+        &AppSettings {
+            history_retention_limit: limit,
+        },
+    )?;
+    with_lock(|| {
+        let mut entries = load_file(history_path)?;
+        let before = entries.len();
+        trim_entries(&mut entries, limit);
+        if entries.len() != before {
+            save_file(history_path, &entries)?;
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn record(
     app: &AppHandle,
     connection_id: &str,
@@ -58,36 +165,168 @@ pub fn record(
     success: bool,
     error: Option<String>,
 ) -> Result<(), String> {
-    let mut entries = load(app).unwrap_or_default();
-    entries.insert(
-        0,
-        HistoryEntry {
-            id: Uuid::new_v4().to_string(),
-            connection_id: connection_id.to_string(),
-            connection_name: connection_name.to_string(),
-            sql: sql.to_string(),
-            executed_at: chrono::Utc::now().to_rfc3339(),
-            elapsed_ms,
-            success,
-            error,
-        },
-    );
-    entries.truncate(MAX_ENTRIES);
-
     let path = history_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
-    }
-    let raw = serde_json::to_string_pretty(&entries)
-        .map_err(|error| format!("序列化执行历史失败: {error}"))?;
-    let temp_path = path.with_extension("json.tmp");
-    fs::write(&temp_path, raw).map_err(|error| format!("写入执行历史失败: {error}"))?;
+    let limit = retention_limit(app);
+    let entry = HistoryEntry {
+        id: Uuid::new_v4().to_string(),
+        connection_id: connection_id.to_string(),
+        connection_name: connection_name.to_string(),
+        sql: sql.to_string(),
+        executed_at: chrono::Utc::now().to_rfc3339(),
+        elapsed_ms,
+        success,
+        error,
+    };
+    record_at(&path, limit, entry)
+}
 
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(&path).map_err(|error| format!("替换执行历史失败: {error}"))?;
+fn record_at(path: &Path, limit: usize, entry: HistoryEntry) -> Result<(), String> {
+    with_lock(|| {
+        let mut entries = load_file(path)?;
+        entries.insert(0, entry);
+        trim_entries(&mut entries, limit);
+        save_file(path, &entries)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, connection_id: &str) -> HistoryEntry {
+        HistoryEntry {
+            id: id.to_string(),
+            connection_id: connection_id.to_string(),
+            connection_name: connection_id.to_string(),
+            sql: format!("SELECT {id}"),
+            executed_at: "2026-12-01T00:00:00Z".to_string(),
+            elapsed_ms: 0,
+            success: true,
+            error: None,
+        }
     }
 
-    fs::rename(&temp_path, &path).map_err(|error| format!("保存执行历史失败: {error}"))?;
-    Ok(())
+    fn seed(path: &Path, entries: &[HistoryEntry]) {
+        save_file(path, entries).unwrap();
+    }
+
+    #[test]
+    fn trims_oldest_entries_to_limit() {
+        let mut entries = vec![
+            entry("a", "c1"),
+            entry("b", "c1"),
+            entry("c", "c1"),
+        ];
+        trim_entries(&mut entries, 2);
+        assert_eq!(
+            entries.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+
+        trim_entries(&mut entries, 0);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn record_keeps_only_latest_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        record_at(&path, 2, entry("a", "c1")).unwrap();
+        record_at(&path, 2, entry("b", "c1")).unwrap();
+        record_at(&path, 2, entry("c", "c1")).unwrap();
+
+        let entries = load_file(&path).unwrap();
+        assert_eq!(
+            entries.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["c", "b"]
+        );
+    }
+
+    #[test]
+    fn delete_removes_only_the_matching_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        seed(&path, &[entry("a", "c1"), entry("b", "c1"), entry("c", "c2")]);
+
+        delete_at(&path, "b").unwrap();
+        delete_at(&path, "missing").unwrap();
+
+        let entries = load_file(&path).unwrap();
+        assert_eq!(
+            entries.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+    }
+
+    #[test]
+    fn clears_only_the_matching_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        seed(&path, &[entry("a", "c1"), entry("b", "c2"), entry("c", "c1")]);
+
+        clear_for_connection_at(&path, "c1").unwrap();
+
+        let entries = load_file(&path).unwrap();
+        assert_eq!(
+            entries.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["b"]
+        );
+    }
+
+    #[test]
+    fn lowering_retention_trims_immediately_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let history_path = dir.path().join("history.json");
+        seed(
+            &history_path,
+            &[
+                entry("a", "c1"),
+                entry("b", "c1"),
+                entry("c", "c1"),
+                entry("d", "c1"),
+                entry("e", "c1"),
+            ],
+        );
+
+        set_retention_limit_at(&settings_path, &history_path, 200).unwrap();
+        assert_eq!(settings::load_at(&settings_path).history_retention_limit, 200);
+        let entries = load_file(&history_path).unwrap();
+        assert_eq!(
+            entries.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c", "d", "e"]
+        );
+
+        set_retention_limit_at(&settings_path, &history_path, 0).unwrap();
+        assert_eq!(load_file(&history_path).unwrap().len(), 5);
+
+        assert!(set_retention_limit_at(&settings_path, &history_path, 123).is_err());
+        assert_eq!(settings::load_at(&settings_path).history_retention_limit, 0);
+    }
+
+    #[test]
+    fn concurrent_records_do_not_lose_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let handles: Vec<_> = (0..8)
+            .map(|worker| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for index in 0..25 {
+                        record_at(&path, 0, entry(&format!("{worker}-{index}"), "c1")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let entries = load_file(&path).unwrap();
+        assert_eq!(entries.len(), 200);
+        let mut ids: Vec<_> = entries.iter().map(|item| item.id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 200);
+    }
 }

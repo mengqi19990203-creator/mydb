@@ -315,4 +315,4 @@ WebView 默认右键菜单由 `App.vue` 的全局 `contextmenu` 监听接管：�
 ## 参考
 
 - [DBX](https://github.com/t8y2/dbx)：Tauri 2 + Rust + Vue 3 的同类实现，Apache-2.0。
-- 本项目是独立实现，不复制 DBX 源码；仅在架构与交互上参考。
+- 本项目主要为独立实现；少量派生自 DBX 的代码在文件头标注 "Portions derived from DBX (Apache-2.0); modified for mydb."，并在根目录 `NOTICE` 登记文件路径与来源。未标注的文件仅在架构与交互上参考。

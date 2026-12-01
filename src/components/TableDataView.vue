@@ -12,6 +12,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import BatchSetDialog from "./BatchSetDialog.vue";
 import ChangePreviewDialog from "./ChangePreviewDialog.vue";
+import ConditionalUpdateDialog from "./ConditionalUpdateDialog.vue";
 import CellValueDialog from "./CellValueDialog.vue";
 import ColumnFormatDialog from "./ColumnFormatDialog.vue";
 import ColumnVisibilityPanel from "./ColumnVisibilityPanel.vue";
@@ -123,6 +124,7 @@ import type {
 const props = withDefaults(
   defineProps<{
     connectionId: string;
+    connectionLabel?: string;
     table: string;
     tableKind?: string;
     databaseLabel?: string;
@@ -146,6 +148,7 @@ const emit = defineEmits<{
     payload: { table: string; filter: string; label: string },
   ];
   "connection-error": [message: string];
+  "pending-count": [count: number];
 }>();
 
 const vFocus = {
@@ -241,6 +244,7 @@ const selectedRows = ref<Set<number>>(new Set());
 const pageInput = ref("1");
 const previewOpen = ref(false);
 const batchSetOpen = ref(false);
+const conditionalUpdateOpen = ref(false);
 const filterBuilderOpen = ref(false);
 const pendingGuard = ref<PendingGuard | null>(null);
 const batchDeleteCount = ref<number | null>(null);
@@ -717,6 +721,14 @@ const pendingCount = computed(() => {
   return updated + pendingDeletes.value.size + pendingInserts.value.length;
 });
 const hasPendingChanges = computed(() => pendingCount.value > 0);
+
+// J-03: 单一出口上报待提交数量，避免在每个编辑入口手写事件。
+watch(
+  pendingCount,
+  (count) => emit("pending-count", count),
+  { immediate: true },
+);
+
 const selectedCount = computed(() => selectedRows.value.size);
 const allDisplaySelected = computed(
   () =>
@@ -727,6 +739,21 @@ const allDisplaySelected = computed(
 const batchSetColumns = computed(() =>
   columns.value.filter((column) => !isBinaryColumn(column)),
 );
+const conditionalUpdateColumns = computed(() =>
+  columns.value.filter(
+    (column) =>
+      !column.primaryKey &&
+      !column.autoIncrement &&
+      !isBinaryColumn(column),
+  ),
+);
+const conditionalUpdateReason = computed(() => {
+  if (props.readOnly) return "当前连接为只读";
+  if (!isTable.value) return "视图不支持条件批量更新";
+  if (!primaryKeys.value.length) return "无主键，无法保证条件更新范围";
+  if (!conditionalUpdateColumns.value.length) return "没有可更新的列";
+  return "";
+});
 const updateCopyReason = computed(() => {
   if (loading.value) return "数据加载中";
   if (saving.value) return "正在保存，暂不能复制 UPDATE";
@@ -3142,6 +3169,22 @@ function batchSetValue(columnName: string, rawValue: string, useNull: boolean) {
   showMessage(`已为 ${selectedRows.value.size} 行设置待提交值`);
 }
 
+function openConditionalUpdate() {
+  if (conditionalUpdateReason.value) {
+    showMessage(conditionalUpdateReason.value);
+    return;
+  }
+  ensureClean("打开条件批量更新", () => {
+    conditionalUpdateOpen.value = true;
+  });
+}
+
+async function onConditionalUpdateApplied(affected: number) {
+  conditionalUpdateOpen.value = false;
+  await load(offset.value);
+  showMessage(`已更新 ${affected} 行`);
+}
+
 function cloneSelectedRows() {
   const clones: InsertDraft[] = [];
   for (const rowIndex of selectedRows.value) {
@@ -3325,6 +3368,8 @@ function requestRefresh() {
 
 defineExpose({
   hasPendingChanges,
+  pendingCount,
+  submitError: error,
   discardPendingChanges,
   submitPendingChanges,
 });
@@ -3469,6 +3514,18 @@ defineExpose({
         >
           <Icon name="bolt" :size="14" />
           生成数据…
+        </button>
+        <button
+          class="button ghost compact"
+          :disabled="Boolean(conditionalUpdateReason)"
+          :title="
+            conditionalUpdateReason ||
+            '按 WHERE 条件批量更新整表匹配行（单列）'
+          "
+          @click="openConditionalUpdate"
+        >
+          <Icon name="filter" :size="14" />
+          条件批量更新…
         </button>
         <button
           class="button ghost compact"
@@ -4094,6 +4151,22 @@ defineExpose({
       :selected-count="selectedCount"
       @close="batchSetOpen = false"
       @apply="batchSetValue"
+    />
+
+    <ConditionalUpdateDialog
+      :open="conditionalUpdateOpen"
+      :connection-id="connectionId"
+      :connection-label="connectionLabel"
+      :table="table"
+      :database="database"
+      :schema="schema"
+      :database-label="databaseLabel"
+      :driver="driverKind"
+      :columns="columns"
+      :current-where="appliedFilter"
+      :read-only="readOnly"
+      @close="conditionalUpdateOpen = false"
+      @applied="onConditionalUpdateApplied"
     />
 
     <ChangePreviewDialog

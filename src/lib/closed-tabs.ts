@@ -10,6 +10,7 @@ export interface ClosedQueryTab {
   sql: string;
   filePath: string | null;
   savedSql: string | null;
+  fileMtime: number | null;
   hadTransaction: boolean;
 }
 

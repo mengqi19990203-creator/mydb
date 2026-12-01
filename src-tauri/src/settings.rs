@@ -1,0 +1,132 @@
+// Portions derived from DBX (Apache-2.0); modified for mydb.
+// Reference: crates/dbx-core/src/persistence/history.rs (retention options),
+// src-tauri/src/commands/app_settings.rs (validated setting persistence).
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager};
+
+pub const DEFAULT_HISTORY_RETENTION_LIMIT: usize = 1000;
+pub const HISTORY_RETENTION_OPTIONS: [usize; 5] = [0, 200, 1000, 5000, 10000];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub history_retention_limit: usize,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            history_retention_limit: DEFAULT_HISTORY_RETENTION_LIMIT,
+        }
+    }
+}
+
+pub fn is_valid_history_retention(limit: usize) -> bool {
+    HISTORY_RETENTION_OPTIONS.contains(&limit)
+}
+
+pub fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| format!("无法获取配置目录: {error}"))?;
+    Ok(dir.join("settings.json"))
+}
+
+/// Missing, empty, corrupt, or out-of-range settings fall back to defaults
+/// instead of blocking startup.
+pub fn load(app: &AppHandle) -> AppSettings {
+    settings_path(app)
+        .map(|path| load_at(&path))
+        .unwrap_or_default()
+}
+
+pub fn load_at(path: &Path) -> AppSettings {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) if !raw.trim().is_empty() => raw,
+        _ => return AppSettings::default(),
+    };
+    let mut settings: AppSettings = match serde_json::from_str(&raw) {
+        Ok(settings) => settings,
+        Err(_) => return AppSettings::default(),
+    };
+    if !is_valid_history_retention(settings.history_retention_limit) {
+        settings.history_retention_limit = DEFAULT_HISTORY_RETENTION_LIMIT;
+    }
+    settings
+}
+
+pub fn save_at(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(settings)
+        .map_err(|error| format!("序列化设置失败: {error}"))?;
+    write_json_atomic(path, &raw, "设置")
+}
+
+pub(crate) fn write_json_atomic(path: &Path, raw: &str, label: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
+    }
+    let temp_path = path.with_extension("json.tmp");
+    fs::write(&temp_path, raw).map_err(|error| format!("写入{label}失败: {error}"))?;
+
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path).map_err(|error| format!("替换{label}失败: {error}"))?;
+    }
+
+    fs::rename(&temp_path, path).map_err(|error| format!("保存{label}失败: {error}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_defaults_when_file_is_missing_or_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(
+            load_at(&path).history_retention_limit,
+            DEFAULT_HISTORY_RETENTION_LIMIT
+        );
+
+        fs::write(&path, "{not json").unwrap();
+        assert_eq!(
+            load_at(&path).history_retention_limit,
+            DEFAULT_HISTORY_RETENTION_LIMIT
+        );
+
+        fs::write(&path, r#"{"historyRetentionLimit": 123}"#).unwrap();
+        assert_eq!(
+            load_at(&path).history_retention_limit,
+            DEFAULT_HISTORY_RETENTION_LIMIT
+        );
+    }
+
+    #[test]
+    fn saves_and_reloads_valid_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save_at(
+            &path,
+            &AppSettings {
+                history_retention_limit: 200,
+            },
+        )
+        .unwrap();
+        assert_eq!(load_at(&path).history_retention_limit, 200);
+    }
+
+    #[test]
+    fn accepts_only_supported_retention_limits() {
+        for limit in HISTORY_RETENTION_OPTIONS {
+            assert!(is_valid_history_retention(limit));
+        }
+        assert!(!is_valid_history_retention(123));
+        assert!(!is_valid_history_retention(1));
+    }
+}

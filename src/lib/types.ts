@@ -167,6 +167,22 @@ export interface QueryResult {
   isQuery: boolean;
 }
 
+export interface QueryEditColumn {
+  resultName: string;
+  sourceName: string;
+  dataType: string;
+  nullable: boolean;
+  primaryKey: boolean;
+  editable: boolean;
+}
+
+export interface QueryEditability {
+  editable: boolean;
+  reason: string | null;
+  table: string | null;
+  columns: QueryEditColumn[];
+}
+
 export interface CancelQueryResult {
   cancelled: boolean;
   message: string;
@@ -465,6 +481,27 @@ export interface TableChangeResult {
   applied: number;
 }
 
+export interface ConditionalUpdateRequest {
+  connectionId: string;
+  table: string;
+  database?: string;
+  schema?: string | null;
+  column: string;
+  value: unknown;
+  useNull: boolean;
+  whereClause: string;
+}
+
+export interface ConditionalUpdatePreview {
+  count: number;
+  sql: string;
+}
+
+export interface ConditionalUpdateResult {
+  affected: number;
+  sql: string;
+}
+
 export interface SchemaApplyResult {
   applied: number;
   total: number;
@@ -536,6 +573,81 @@ export interface BackupRun {
 export interface BackupRunSummary {
   run: BackupRun;
   nextRun: string | null;
+}
+
+export type RestoreSourceKind = "sql" | "nb3" | "sqlite" | "mongo-dump";
+
+export interface RestoreRecord {
+  id: string;
+  connectionId: string;
+  connectionName: string;
+  sourcePath: string;
+  sourceKind: RestoreSourceKind | string;
+  startedAt: string;
+  finishedAt: string | null;
+  status: "running" | "success" | "failed" | "cancelled" | string;
+  applied: number;
+  total: number | null;
+  nextIndex: number;
+  canResume: boolean;
+  error: string | null;
+  safetyBackup: string | null;
+}
+
+export interface RestoreSourceObject {
+  name: string;
+  kind: string;
+  rows: number | null;
+}
+
+export interface RestoreSourcePreview {
+  path: string;
+  kind: RestoreSourceKind | string;
+  driver: string;
+  sizeBytes: number;
+  statementCount: number | null;
+  totalRows: number | null;
+  database: string | null;
+  schema: string | null;
+  sourceDriver: string | null;
+  objects: RestoreSourceObject[];
+  warnings: string[];
+}
+
+export interface RestoreOptions {
+  stopOnError: boolean;
+  useTransaction: boolean;
+  dropExisting: boolean;
+  restoreIndexes: boolean;
+  batchSize: number;
+}
+
+export interface RestoreProgress {
+  operationId: string | null;
+  stage: string;
+  message: string;
+  object: string | null;
+  index: number;
+  total: number | null;
+  elapsedMs: number;
+}
+
+export interface RestoreSummary {
+  record: RestoreRecord;
+  warnings: string[];
+}
+
+export interface MongoDumpSummary {
+  path: string;
+  database: string;
+  collections: number;
+  documents: number;
+  bytes: number;
+}
+
+export interface SqliteBackupSummary {
+  path: string;
+  bytes: number;
 }
 
 export interface GeneratorColumn {
@@ -643,6 +755,42 @@ export interface ServerProcess {
   info: string;
 }
 
+export type InfoFieldKind = "text" | "bytes" | "count" | "duration" | "status";
+
+export interface InfoField {
+  label: string;
+  value: string;
+  kind?: InfoFieldKind;
+  hint?: string;
+}
+
+export interface InfoSection {
+  id: string;
+  title: string;
+  fields: InfoField[];
+  error?: string;
+  note?: string;
+}
+
+export interface ServerInfo {
+  driver: Driver | string;
+  connectionName: string;
+  target: string;
+  scope: string;
+  readOnly: boolean;
+  generatedAt: string;
+  sections: InfoSection[];
+}
+
+export interface ObjectInfo {
+  driver: Driver | string;
+  kind: string;
+  name: string;
+  scope: string;
+  generatedAt: string;
+  sections: InfoSection[];
+}
+
 export interface ScopeSearchHit {
   database: string | null;
   schema: string | null;
@@ -650,6 +798,45 @@ export interface ScopeSearchHit {
   kind: string;
   column: string | null;
   owner: string | null;
+}
+
+export type StructureSearchMatch = "name" | "comment" | "tableComment";
+
+export interface StructureSearchHit {
+  schema: string | null;
+  tableName: string;
+  tableType: string;
+  columnName: string | null;
+  columnComment: string | null;
+  tableComment: string | null;
+  matchedIn: StructureSearchMatch[];
+}
+
+export interface DatabaseSearchRowHit {
+  table: string;
+  columns: string[];
+  row: unknown[];
+  matchedColumns: string[];
+  filter: string;
+}
+
+export interface DatabaseSearchTableGroup {
+  table: string;
+  tableType: string;
+  rows: DatabaseSearchRowHit[];
+  truncated: boolean;
+}
+
+export interface DatabaseSearchError {
+  table: string;
+  message: string;
+}
+
+export interface DatabaseSearchResult {
+  groups: DatabaseSearchTableGroup[];
+  errors: DatabaseSearchError[];
+  scanned: number;
+  truncated: boolean;
 }
 
 export interface TransferTable {
@@ -755,6 +942,39 @@ export interface ColumnValue {
   value: unknown;
 }
 
+export interface SqlFileEntry {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  modifiedMs: number | null;
+}
+
+export interface SqlFileContent {
+  contents: string;
+  size: number;
+  modifiedMs: number | null;
+}
+
+export interface SqlFileStat {
+  exists: boolean;
+  size: number;
+  modifiedMs: number | null;
+}
+
+export interface SqlFileSearchHit {
+  path: string;
+  name: string;
+  line: number;
+  preview: string;
+}
+
+export interface SqlFileSearchResult {
+  hits: SqlFileSearchHit[];
+  scannedFiles: number;
+  truncated: boolean;
+}
+
 export interface TableRows {
   columns: ColumnInfo[];
   rows: unknown[][];
@@ -831,6 +1051,15 @@ export interface RedisDatabases {
   cluster: boolean;
 }
 
+export interface RedisSlowlogEntry {
+  id: number;
+  timestamp: number;
+  durationMicros: number;
+  command: string;
+  clientAddr: string | null;
+  clientName: string | null;
+}
+
 export interface MongoConsoleOutcome {
   index: number;
   statement: string;
@@ -863,4 +1092,59 @@ export interface MongoConsoleResponse {
   refreshCollections: boolean;
   error: string | null;
   errorIndex: number | null;
+}
+
+// J-03 未提交工作与事务中心：跨标签聚合的会话内状态条目。
+
+export interface UnsavedTransactionItem {
+  kind: "transaction";
+  tabId: string;
+  title: string;
+  connectionName: string;
+  scope: string;
+  startedAt: number | null;
+  busy: boolean;
+}
+
+export interface UnsavedTableDataItem {
+  kind: "table";
+  tabId: string;
+  title: string;
+  table: string;
+  connectionName: string;
+  scope: string;
+  count: number;
+  submitBlockedReason: string;
+}
+
+export interface UnsavedSqlFileItem {
+  kind: "sql-file";
+  tabId: string;
+  title: string;
+  filePath: string;
+  connectionName: string;
+}
+
+export interface UnsavedRunningQueryItem {
+  kind: "running";
+  tabId: string;
+  title: string;
+  connectionName: string;
+  scope: string;
+  startedAt: number | null;
+  stopping: boolean;
+  cancellable: boolean;
+}
+
+export type UnsavedWorkItem =
+  | UnsavedTransactionItem
+  | UnsavedTableDataItem
+  | UnsavedSqlFileItem
+  | UnsavedRunningQueryItem;
+
+export interface UnsavedWorkCounts {
+  transactions: number;
+  tableData: number;
+  sqlFiles: number;
+  running: number;
 }

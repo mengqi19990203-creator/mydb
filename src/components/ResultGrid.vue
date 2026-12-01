@@ -105,6 +105,14 @@ const props = defineProps<{
   running: boolean;
   formats?: ColumnFormatEntry[];
   driver?: Driver;
+  /// Edit mode for an editable single-table query result.
+  editable?: boolean;
+  /// Result column index -> source column name; null means read-only.
+  editColumns?: Array<string | null>;
+  /// Pending cell values keyed by "originalRowIndex:columnIndex".
+  editOverrides?: Record<string, unknown>;
+  /// Original row indexes pending deletion.
+  editDeleted?: number[];
 }>();
 
 const emit = defineEmits<{
@@ -120,6 +128,8 @@ const emit = defineEmits<{
   ];
   "chart-data": [data: ChartData];
   "update:formats": [entries: ColumnFormatEntry[]];
+  "edit-cell": [payload: { rowIndex: number; colIndex: number }];
+  "delete-row": [rowIndex: number];
 }>();
 
 const columnWidths = reactive<Record<number, number>>({});
@@ -691,6 +701,68 @@ const sortedRows = computed<unknown[][]>(() => {
     );
   });
 });
+
+const originalRowIndex = computed(() => {
+  const map = new Map<unknown[], number>();
+  props.result?.rows.forEach((row, index) => map.set(row, index));
+  return map;
+});
+
+function rowIndexAt(row: unknown[]): number {
+  return originalRowIndex.value.get(row) ?? -1;
+}
+
+function isRowDeleted(row: unknown[]): boolean {
+  const index = rowIndexAt(row);
+  return index >= 0 && Boolean(props.editDeleted?.includes(index));
+}
+
+function hasOverride(row: unknown[], colIndex: number): boolean {
+  const index = rowIndexAt(row);
+  if (index < 0 || !props.editOverrides) return false;
+  return Object.prototype.hasOwnProperty.call(
+    props.editOverrides,
+    `${index}:${colIndex}`,
+  );
+}
+
+function effectiveCell(row: unknown[], colIndex: number): unknown {
+  const index = rowIndexAt(row);
+  if (index >= 0 && props.editOverrides) {
+    const key = `${index}:${colIndex}`;
+    if (Object.prototype.hasOwnProperty.call(props.editOverrides, key)) {
+      return props.editOverrides[key];
+    }
+  }
+  return row[colIndex];
+}
+
+function rowDeletedAt(sortedIndex: number): boolean {
+  const row = sortedRows.value[sortedIndex];
+  return row ? isRowDeleted(row) : false;
+}
+
+function editCellFromMenu() {
+  const menu = cellMenu.value;
+  if (!menu) return;
+  const row = sortedRows.value[menu.rowIndex];
+  if (!row || !props.editColumns?.[menu.colIndex]) return;
+  closeMenus();
+  emit("edit-cell", {
+    rowIndex: rowIndexAt(row),
+    colIndex: menu.colIndex,
+  });
+}
+
+function toggleDeleteRowFromMenu() {
+  const menu = cellMenu.value;
+  if (!menu) return;
+  const row = sortedRows.value[menu.rowIndex];
+  if (!row) return;
+  const index = rowIndexAt(row);
+  closeMenus();
+  if (index >= 0) emit("delete-row", index);
+}
 
 const selectionRange = computed(() =>
   selection.value ? normalizeRange(selection.value) : null,
@@ -1377,7 +1449,14 @@ function openValueFromMenu() {
 }
 
 function onCellDoubleClick(rowIndex: number, colIndex: number) {
-  const value = sortedRows.value[rowIndex]?.[colIndex];
+  const row = sortedRows.value[rowIndex];
+  if (!row) return;
+  if (props.editable && props.editColumns?.[colIndex]) {
+    const index = rowIndexAt(row);
+    if (index >= 0) emit("edit-cell", { rowIndex: index, colIndex });
+    return;
+  }
+  const value = effectiveCell(row, colIndex);
   if (typeof value === "number" || typeof value === "boolean") return;
   openValueViewer(rowIndex, colIndex);
 }
@@ -1640,6 +1719,24 @@ function requestExport() {
   emit("export-request", snapshot);
 }
 
+/// Visible columns + the current filtered / sorted rows for image snapshots.
+/// Values stay raw so the renderer can format booleans, NULLs and objects.
+function getSnapshotData() {
+  const result = props.result;
+  if (!result || !result.rows.length) return null;
+  const columns = visibleColumns.value;
+  if (!columns.length) return null;
+  return {
+    columns: columns.map((column) => column.name),
+    rows: sortedRows.value.map((row) =>
+      columns.map((column) => row[column.index] ?? null),
+    ),
+    sourceRowCount: result.rows.length,
+    filteredOut: Math.max(0, result.rows.length - filteredRows.value.length),
+    truncated: result.truncated,
+  };
+}
+
 function copyAll() {
   const snapshot = buildExportSnapshot();
   if (!snapshot) return;
@@ -1801,6 +1898,7 @@ defineExpose({
   openFilter,
   clearSelection,
   getChartData: buildChartData,
+  getSnapshotData,
   openCopyDialog,
 });
 
@@ -2008,14 +2106,18 @@ onBeforeUnmount(() => {
           v-for="entry in virtualRows"
           :key="entry.index"
           class="data-row"
+          :class="{ 'grid-row-deleted': isRowDeleted(entry.row) }"
         >
           <td class="row-index">{{ entry.index + 1 }}</td>
           <td
             v-for="column in visibleColumns"
             :key="column.index"
             :class="{
-              null: isNull(entry.row[column.index]),
-              num: typeof entry.row[column.index] === 'number',
+              null: isNull(effectiveCell(entry.row, column.index)),
+              num: typeof effectiveCell(entry.row, column.index) === 'number',
+              'grid-cell-edited': hasOverride(entry.row, column.index),
+              'grid-cell-editable':
+                editable && Boolean(editColumns?.[column.index]),
               'menu-target':
                 cellMenu?.rowIndex === entry.index &&
                 cellMenu?.colIndex === column.index,
@@ -2027,7 +2129,10 @@ onBeforeUnmount(() => {
               'grid-selected': isGridSelected(entry.index, column.index),
               'grid-active-cell': isActiveCell(entry.index, column.index),
               'format-cell-warning': Boolean(
-                formatWarningForColumn(entry.row[column.index], column.index),
+                formatWarningForColumn(
+                  effectiveCell(entry.row, column.index),
+                  column.index,
+                ),
               ),
             }"
             :style="
@@ -2035,7 +2140,9 @@ onBeforeUnmount(() => {
                 ? { left: `${frozenLeft[column.index]}px` }
                 : undefined
             "
-            :title="cellTitle(entry.row[column.index], column.index)"
+            :title="
+              cellTitle(effectiveCell(entry.row, column.index), column.index)
+            "
             tabindex="-1"
             :data-cell="`${entry.index}:${column.index}`"
             @mousedown="onCellMouseDown($event, entry.index, column.index)"
@@ -2045,7 +2152,12 @@ onBeforeUnmount(() => {
               openCellMenu($event, entry.index, column.index)
             "
           >
-            <template v-if="highlightFor(entry.index, column.index)">
+            <template
+              v-if="
+                !hasOverride(entry.row, column.index) &&
+                highlightFor(entry.index, column.index)
+              "
+            >
               <span
                 v-for="(segment, segmentIndex) in highlightFor(
                   entry.index,
@@ -2056,7 +2168,12 @@ onBeforeUnmount(() => {
               >{{ segment.text }}</span>
             </template>
             <template v-else>
-              {{ formatCellForColumn(entry.row[column.index], column.index) }}
+              {{
+                formatCellForColumn(
+                  effectiveCell(entry.row, column.index),
+                  column.index,
+                )
+              }}
             </template>
           </td>
           <td
@@ -2114,6 +2231,25 @@ onBeforeUnmount(() => {
         <Icon name="list" :size="14" />
         查看行详情…
       </button>
+      <template v-if="editable">
+        <div class="context-separator"></div>
+        <button
+          v-if="editColumns?.[cellMenu.colIndex]"
+          class="context-menu-item"
+          @click="editCellFromMenu"
+        >
+          <Icon name="edit" :size="14" />
+          编辑单元格…
+        </button>
+        <button class="context-menu-item" @click="toggleDeleteRowFromMenu">
+          <Icon name="trash" :size="14" />
+          {{
+            rowDeletedAt(cellMenu.rowIndex)
+              ? "撤销删除此行"
+              : "删除此行（待提交）"
+          }}
+        </button>
+      </template>
       <button
         class="context-menu-item"
         :disabled="filterConditions.length >= RESULT_FILTER_LIMIT"

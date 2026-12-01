@@ -9,19 +9,25 @@ import {
   watch,
 } from "vue";
 import ResizeHandle from "./ResizeHandle.vue";
+import AutoRefreshControl from "./AutoRefreshControl.vue";
 import ExplainPlanViewer from "./ExplainPlanViewer.vue";
+import GridSnapshotDialog from "./GridSnapshotDialog.vue";
 import ResultChart from "./ResultChart.vue";
 import ResultExportDialog from "./ResultExportDialog.vue";
 import PinnedResultBar from "./PinnedResultBar.vue";
 import ResultCompareDialog from "./ResultCompareDialog.vue";
 import ResultGrid from "./ResultGrid.vue";
 import ResultProfile from "./ResultProfile.vue";
+import ChangePreviewDialog from "./ChangePreviewDialog.vue";
+import QueryCellEditDialog from "./QueryCellEditDialog.vue";
 import ResultTranspose from "./ResultTranspose.vue";
 import SqlCheckDialog from "./SqlCheckDialog.vue";
 import SqlEditor from "./SqlEditor.vue";
 import Icon from "./Icon.vue";
+import * as api from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
 import { checkSql } from "../lib/sql-check";
+import { quoteIdentifier, sqlLiteral } from "../lib/sql-literal";
 import { extractSqlParameters } from "../lib/sql-parameters";
 import { hasSqlContent, splitSqlStatements } from "../lib/sql-statements";
 import {
@@ -33,9 +39,16 @@ import type { SqlNavigationPayload } from "../lib/sql-navigation";
 import type { ColumnFormatEntry } from "../lib/column-format";
 import type { ResultExportSnapshot } from "../lib/result-export";
 import type { ChartData } from "../lib/result-chart";
+import {
+  MAX_SNAPSHOT_ROWS,
+  type GridSnapshotSource,
+} from "../lib/grid-snapshot";
 import type {
+  ColumnValue,
   Driver,
   ExplainResult,
+  PendingTableChange,
+  QueryEditability,
   QueryResult,
   ScopeTableColumns,
   SqlCheckIssue,
@@ -76,6 +89,15 @@ const props = defineProps<{
   parameterCount?: number;
   scriptContinueOnError?: boolean;
   scriptWrapInTransaction?: boolean;
+  autoRefreshEnabled?: boolean;
+  autoRefreshInterval?: number;
+  autoRefreshLoading?: boolean;
+  autoRefreshDisabledReason?: string;
+  autoRefreshFailureCount?: number;
+  connectionId?: string | null;
+  /// SQL text that produced the current result; used for editability analysis.
+  resultSql?: string | null;
+  readOnly?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -87,6 +109,7 @@ const emit = defineEmits<{
   stop: [];
   explain: [];
   "open-snippets": [];
+  "open-files": [];
   "open-format-settings": [];
   "open-parameters": [];
   "open-datasets": [];
@@ -108,6 +131,15 @@ const emit = defineEmits<{
   "unpin-result": [id: string];
   "rename-pin": [payload: { id: string; name: string }];
   "select-pin": [id: string | null];
+  "auto-refresh-now": [];
+  "auto-refresh-interval": [seconds: number];
+  "apply-result-edits": [
+    payload: {
+      tabId: string;
+      updates: Array<{ rowIndex: number; values: Array<[number, unknown]> }>;
+      deleted: number[];
+    },
+  ];
 }>();
 
 const liveResultGrid = ref<InstanceType<typeof ResultGrid> | null>(null);
@@ -118,6 +150,7 @@ watch(
   () => [props.tabId, props.result],
   () => {
     columnFormats.value = [];
+    snapshotOpen.value = false;
   },
 );
 const sqlEditor = ref<InstanceType<typeof SqlEditor> | null>(null);
@@ -230,6 +263,347 @@ const checkScopeLabel = computed(() => {
   if (checkResult.value?.scope === "statement") return "当前语句";
   return checkScope.value === "tab" ? "整个标签" : "当前语句";
 });
+
+// P1-1: edit rows from a single-table SELECT result. Changes stay local
+// until they are previewed and committed through the same transactional
+// table-change path the data grid uses.
+interface EditCellTarget {
+  rowIndex: number;
+  colIndex: number;
+}
+
+const editability = ref<QueryEditability | null>(null);
+const editabilityLoading = ref(false);
+const editMode = ref(false);
+const editOverrides = ref<Record<string, unknown>>({});
+const editDeleted = ref<number[]>([]);
+const editCellTarget = ref<EditCellTarget | null>(null);
+const editPreviewOpen = ref(false);
+const editSaving = ref(false);
+let editabilityRequest = 0;
+
+const editRestriction = computed(() => {
+  if (activePin.value) return "固定结果只读，不能直接编辑";
+  if (props.running) return "查询执行中";
+  if (!props.connectionId) return "当前标签没有连接";
+  if (props.readOnly) return "当前连接为只读";
+  if (!props.result) return "没有可编辑的结果";
+  if (!props.result.isQuery) return "当前语句没有结果集";
+  if (!props.resultSql) return "无法定位产生该结果的 SQL";
+  if (props.resultSets.length > 1) return "多语句结果暂不支持直接编辑";
+  return "";
+});
+const editEnabled = computed(
+  () => !editRestriction.value && Boolean(editability.value?.editable),
+);
+const editDisabledReason = computed(() => {
+  if (editRestriction.value) return editRestriction.value;
+  if (editabilityLoading.value) return "正在分析查询结构…";
+  return editability.value?.reason || "当前查询不支持直接编辑";
+});
+const editActive = computed(() => editMode.value && editEnabled.value);
+const editColumns = computed<Array<string | null>>(() => {
+  if (!editability.value?.table) return [];
+  return editability.value.columns.map((column) =>
+    column.editable ? column.sourceName : null,
+  );
+});
+const editUpdateRows = computed(() => {
+  const deleted = new Set(editDeleted.value);
+  const rows = new Set<number>();
+  for (const key of Object.keys(editOverrides.value)) {
+    const rowIndex = Number(key.split(":")[0]);
+    if (!deleted.has(rowIndex)) rows.add(rowIndex);
+  }
+  return rows.size;
+});
+const editPendingCount = computed(
+  () => editUpdateRows.value + editDeleted.value.length,
+);
+
+function clearEditState() {
+  editabilityRequest += 1;
+  editability.value = null;
+  editabilityLoading.value = false;
+  editMode.value = false;
+  editOverrides.value = {};
+  editDeleted.value = [];
+  editCellTarget.value = null;
+  editPreviewOpen.value = false;
+  editSaving.value = false;
+}
+
+async function refreshEditability() {
+  clearEditState();
+  if (
+    editRestriction.value ||
+    !props.connectionId ||
+    !props.resultSql ||
+    !props.result?.isQuery
+  ) {
+    return;
+  }
+  const request = editabilityRequest;
+  editabilityLoading.value = true;
+  try {
+    const analysis = await api.getQueryEditability(
+      props.connectionId,
+      props.resultSql,
+      props.result.columns,
+    );
+    if (request !== editabilityRequest) return;
+    editability.value = analysis;
+  } catch (reason) {
+    if (request !== editabilityRequest) return;
+    editability.value = {
+      editable: false,
+      reason: String(reason),
+      table: null,
+      columns: [],
+    };
+  } finally {
+    if (request === editabilityRequest) editabilityLoading.value = false;
+  }
+}
+
+watch(
+  () => [
+    props.tabId,
+    props.connectionId,
+    props.resultSql,
+    props.result,
+    props.resultSets.length,
+    props.readOnly,
+  ],
+  () => {
+    void refreshEditability();
+  },
+  { immediate: true },
+);
+
+function sameCellValue(left: unknown, right: unknown): boolean {
+  const leftNull = left === null || left === undefined;
+  const rightNull = right === null || right === undefined;
+  if (leftNull && rightNull) return true;
+  if (leftNull || rightNull) return false;
+  if (typeof left === "object" && typeof right === "object") {
+    try {
+      return JSON.stringify(left) === JSON.stringify(right);
+    } catch {
+      return false;
+    }
+  }
+  return left === right;
+}
+
+function rowKeys(rowIndex: number): ColumnValue[] {
+  const row = props.result?.rows[rowIndex];
+  const analysis = editability.value;
+  if (!row || !analysis) return [];
+  const keys: ColumnValue[] = [];
+  analysis.columns.forEach((column, index) => {
+    if (!column.primaryKey) return;
+    keys.push({
+      column: column.sourceName,
+      value: row[index] === undefined ? null : row[index],
+    });
+  });
+  return keys;
+}
+
+function buildEditPatches() {
+  const result = props.result;
+  const analysis = editability.value;
+  const updates: Array<{ rowIndex: number; values: Array<[number, unknown]> }> =
+    [];
+  const deleted = [...editDeleted.value].sort((left, right) => left - right);
+  if (!result || !analysis) return { updates, deleted };
+  const deletedSet = new Set(deleted);
+  const rowIndices = new Set<number>();
+  for (const key of Object.keys(editOverrides.value)) {
+    const rowIndex = Number(key.split(":")[0]);
+    if (!deletedSet.has(rowIndex)) rowIndices.add(rowIndex);
+  }
+  for (const rowIndex of [...rowIndices].sort((left, right) => left - right)) {
+    const row = result.rows[rowIndex];
+    if (!row) continue;
+    const values: Array<[number, unknown]> = [];
+    for (const [key, value] of Object.entries(editOverrides.value)) {
+      const [overrideRow, colIndex] = key.split(":").map(Number);
+      if (overrideRow !== rowIndex) continue;
+      const column = analysis.columns[colIndex];
+      if (!column?.editable) continue;
+      if (sameCellValue(value, row[colIndex])) continue;
+      values.push([colIndex, value]);
+    }
+    if (values.length) updates.push({ rowIndex, values });
+  }
+  return { updates, deleted };
+}
+
+function buildPendingChanges(): PendingTableChange[] {
+  const result = props.result;
+  const analysis = editability.value;
+  if (!result || !analysis?.table) return [];
+  const patches = buildEditPatches();
+  const changes: PendingTableChange[] = [];
+  for (const rowIndex of patches.deleted) {
+    if (!result.rows[rowIndex]) continue;
+    changes.push({
+      kind: "delete",
+      keys: rowKeys(rowIndex),
+      changes: [],
+      values: [],
+      singleRow: false,
+    });
+  }
+  for (const update of patches.updates) {
+    const row = result.rows[update.rowIndex];
+    if (!row) continue;
+    changes.push({
+      kind: "update",
+      keys: rowKeys(update.rowIndex),
+      changes: update.values.map(([colIndex, value]) => ({
+        column: analysis.columns[colIndex].sourceName,
+        value,
+      })),
+      values: [],
+      singleRow: false,
+    });
+  }
+  return changes;
+}
+
+const pendingEdits = computed(() => buildPendingChanges());
+const editStatements = computed(() => {
+  const table = editability.value?.table;
+  if (!table) return [];
+  const driver = props.driver;
+  const tableRef = quoteIdentifier(table, driver);
+  return pendingEdits.value.map((change) => {
+    const where = change.keys
+      .map((key) =>
+        key.value === null || key.value === undefined
+          ? `${quoteIdentifier(key.column, driver)} IS NULL`
+          : `${quoteIdentifier(key.column, driver)} = ${sqlLiteral(
+              key.value,
+              driver,
+            )}`,
+      )
+      .join(" AND ");
+    if (change.kind === "delete") {
+      return `DELETE FROM ${tableRef} WHERE ${where};`;
+    }
+    const sets = change.changes
+      .map(
+        (item) =>
+          `${quoteIdentifier(item.column, driver)} = ${sqlLiteral(
+            item.value,
+            driver,
+          )}`,
+      )
+      .join(", ");
+    return `UPDATE ${tableRef} SET ${sets} WHERE ${where};`;
+  });
+});
+
+function toggleEditMode() {
+  if (!editEnabled.value) {
+    if (editDisabledReason.value) {
+      handleEditorNotice(editDisabledReason.value, "error");
+    }
+    return;
+  }
+  editMode.value = !editMode.value;
+  if (!editMode.value) editCellTarget.value = null;
+}
+
+function handleEditCell(payload: { rowIndex: number; colIndex: number }) {
+  if (!editActive.value) return;
+  if (editDeleted.value.includes(payload.rowIndex)) return;
+  const column = editability.value?.columns[payload.colIndex];
+  if (!column?.editable) return;
+  editCellTarget.value = payload;
+}
+
+function handleDeleteRow(rowIndex: number) {
+  if (!editActive.value) return;
+  const set = new Set(editDeleted.value);
+  if (set.has(rowIndex)) set.delete(rowIndex);
+  else set.add(rowIndex);
+  editDeleted.value = [...set].sort((left, right) => left - right);
+  if (set.has(rowIndex) && editCellTarget.value?.rowIndex === rowIndex) {
+    editCellTarget.value = null;
+  }
+}
+
+const editCellColumn = computed(() => {
+  const target = editCellTarget.value;
+  if (!target) return null;
+  return editability.value?.columns[target.colIndex] ?? null;
+});
+const editCellValue = computed(() => {
+  const target = editCellTarget.value;
+  if (!target) return null;
+  const key = `${target.rowIndex}:${target.colIndex}`;
+  if (Object.prototype.hasOwnProperty.call(editOverrides.value, key)) {
+    return editOverrides.value[key];
+  }
+  return props.result?.rows[target.rowIndex]?.[target.colIndex] ?? null;
+});
+
+function applyEditCell(value: unknown) {
+  const target = editCellTarget.value;
+  if (!target) return;
+  const row = props.result?.rows[target.rowIndex];
+  const original = row ? row[target.colIndex] : null;
+  const key = `${target.rowIndex}:${target.colIndex}`;
+  const next = { ...editOverrides.value };
+  if (sameCellValue(value, original ?? null)) delete next[key];
+  else next[key] = value;
+  editOverrides.value = next;
+  editCellTarget.value = null;
+}
+
+function discardEdits() {
+  editOverrides.value = {};
+  editDeleted.value = [];
+  editCellTarget.value = null;
+  editPreviewOpen.value = false;
+  handleEditorNotice("已放弃待提交的结果编辑", "info");
+}
+
+function openEditPreview() {
+  if (!editPendingCount.value || !editability.value?.table) return;
+  editPreviewOpen.value = true;
+}
+
+async function submitEdits() {
+  if (editSaving.value) return;
+  const table = editability.value?.table;
+  if (!table || !props.connectionId) return;
+  const changes = pendingEdits.value;
+  if (!changes.length) return;
+  const patches = buildEditPatches();
+  editSaving.value = true;
+  try {
+    await api.applyTableChanges(props.connectionId, table, changes);
+    emit("apply-result-edits", {
+      tabId: props.tabId,
+      updates: patches.updates,
+      deleted: patches.deleted,
+    });
+    editOverrides.value = {};
+    editDeleted.value = [];
+    editCellTarget.value = null;
+    editPreviewOpen.value = false;
+    handleEditorNotice(`已提交 ${changes.length} 项变更`, "info");
+  } catch (reason) {
+    handleEditorNotice(`提交失败：${reason}`, "error");
+  } finally {
+    editSaving.value = false;
+  }
+}
 const filterDisabledReason = computed(() => {
   if (activePin.value) {
     if (!activePin.value.result.isQuery) return "固定结果没有结果集";
@@ -385,6 +759,8 @@ watch(
 
 const exportOpen = ref(false);
 const exportSnapshot = ref<ResultExportSnapshot | null>(null);
+const snapshotOpen = ref(false);
+const snapshotSource = ref<GridSnapshotSource | null>(null);
 const formatMenuOpen = ref(false);
 const formatBusy = ref(false);
 const toast = ref("");
@@ -406,6 +782,33 @@ const exportDisabledReason = computed(() => {
 function requestExport() {
   if (exportDisabledReason.value) return;
   activeGrid.value?.requestExport();
+}
+
+const snapshotDisabledReason = computed(() => {
+  if (activePin.value) return "固定结果暂不支持快照";
+  if (props.running) return "查询执行中";
+  if (props.error) return "查询失败，没有可快照的结果";
+  if (!props.result || !props.result.isQuery) return "当前语句没有结果集";
+  if (!props.result.rows.length) return "结果为空";
+  return "";
+});
+
+function openSnapshot() {
+  if (snapshotDisabledReason.value) return;
+  const data = liveResultGrid.value?.getSnapshotData();
+  if (!data || !data.rows.length) {
+    handleEditorNotice("当前视图没有可快照的行", "error");
+    return;
+  }
+  if (data.rows.length > MAX_SNAPSHOT_ROWS) {
+    handleEditorNotice(
+      `快照最多支持 ${MAX_SNAPSHOT_ROWS} 行，请先筛选结果`,
+      "error",
+    );
+    return;
+  }
+  snapshotSource.value = data;
+  snapshotOpen.value = true;
 }
 
 function runFormatCommand(command: "format-sql" | "compress-sql") {
@@ -673,6 +1076,7 @@ function handleExported(path: string, rows: number) {
 
 defineExpose({
   requestExport,
+  focusEditor: () => sqlEditor.value?.focus(),
   insertSnippet,
   insertAtCursor: (text: string) => sqlEditor.value?.insertAtCursor(text) ?? false,
   getAiSnapshot: () => chartData.value,
@@ -925,6 +1329,14 @@ async function copyError(error: string) {
             <Icon name="list" :size="13" />
             片段
           </button>
+          <button
+            class="button ghost compact"
+            title="SQL 文件面板与 SQL 库"
+            @click="emit('open-files')"
+          >
+            <Icon name="code" :size="13" />
+            文件
+          </button>
           <span class="hint">⌘ / Ctrl + Enter 运行 · 选中时仅执行选中部分</span>
           <span v-if="stopNote" class="hint stop-note">{{ stopNote }}</span>
           <span v-if="inTransaction" class="transaction-badge">
@@ -1044,6 +1456,15 @@ async function copyError(error: string) {
               执行计划
             </button>
           </div>
+          <AutoRefreshControl
+            :enabled="Boolean(autoRefreshEnabled)"
+            :interval-seconds="autoRefreshInterval ?? 10"
+            :loading="Boolean(autoRefreshLoading)"
+            :disabled-reason="autoRefreshDisabledReason ?? ''"
+            :failure-count="autoRefreshFailureCount ?? 0"
+            @refresh="emit('auto-refresh-now')"
+            @select-interval="emit('auto-refresh-interval', $event)"
+          />
           <button
             class="button ghost compact result-pin-button"
             :disabled="Boolean(pinDisabledReason) || running"
@@ -1075,6 +1496,26 @@ async function copyError(error: string) {
           >
             <Icon name="search" :size="13" />
             查找
+          </button>
+          <button
+            v-if="!showExplain && !chartMode && !transposeMode && !profileMode && !activePin"
+            class="button ghost compact"
+            :class="{ active: editMode && editEnabled }"
+            :disabled="!editEnabled"
+            :title="
+              editEnabled
+                ? editMode
+                  ? '退出结果编辑（待提交修改会保留）'
+                  : '开启结果编辑：双击单元格修改，右键可删除行'
+                : editDisabledReason
+            "
+            @click="toggleEditMode"
+          >
+            <Icon name="edit" :size="13" />
+            编辑
+            <span v-if="editPendingCount" class="result-filter-badge">
+              {{ editPendingCount }}
+            </span>
           </button>
           <span
             v-if="activeResult && (!error || activePin) && !showExplain && !profileMode"
@@ -1127,6 +1568,25 @@ async function copyError(error: string) {
           >
             <Icon name="list" :size="13" />
             数据集
+          </button>
+          <button
+            v-if="
+              !showExplain &&
+              !chartMode &&
+              !transposeMode &&
+              !profileMode &&
+              !activePin
+            "
+            class="button ghost compact"
+            :disabled="Boolean(snapshotDisabledReason)"
+            :title="
+              snapshotDisabledReason ||
+              '把当前可见列、筛选和排序结果生成 PNG 快照'
+            "
+            @click="openSnapshot"
+          >
+            <Icon name="image" :size="13" />
+            快照…
           </button>
           <button
             v-if="!showExplain && !chartMode && !transposeMode && !profileMode"
@@ -1286,6 +1746,32 @@ async function copyError(error: string) {
           :filter-count="filterCount"
           @adjust-filter="adjustFilterFromChart"
         />
+        <div
+          v-if="!chartMode && !transposeMode && !profileMode && editPendingCount"
+          class="query-edit-bar"
+          role="status"
+        >
+          <Icon name="edit" :size="13" />
+          <span>
+            待提交：{{ editUpdateRows }} 行修改 ·
+            {{ editDeleted.length }} 行删除
+          </span>
+          <div class="spacer"></div>
+          <button
+            class="button ghost compact"
+            :disabled="editSaving"
+            @click="discardEdits"
+          >
+            放弃
+          </button>
+          <button
+            class="button primary compact"
+            :disabled="editSaving"
+            @click="openEditPreview"
+          >
+            预览并提交…
+          </button>
+        </div>
         <ResultGrid
           ref="liveResultGrid"
           v-show="!chartMode && !transposeMode && !profileMode && !activePin"
@@ -1293,9 +1779,15 @@ async function copyError(error: string) {
           :running="running"
           :driver="driver"
           :formats="columnFormats"
+          :editable="editActive"
+          :edit-columns="editColumns"
+          :edit-overrides="editOverrides"
+          :edit-deleted="editDeleted"
           @update:formats="columnFormats = $event"
           @hidden-change="liveHidden = $event"
           @export-request="handleExportRequest"
+          @edit-cell="handleEditCell"
+          @delete-row="handleDeleteRow"
           @filter-change="
             liveFilter.count = $event.count;
             liveFilter.open = $event.open;
@@ -1358,6 +1850,32 @@ async function copyError(error: string) {
       "
       @close="closeExport"
       @exported="handleExported"
+    />
+
+    <GridSnapshotDialog
+      :open="snapshotOpen"
+      :source="snapshotSource"
+      :tab-title="tabTitle"
+      @close="snapshotOpen = false"
+    />
+
+    <QueryCellEditDialog
+      :open="Boolean(editCellTarget && editCellColumn)"
+      :column-name="editCellColumn?.sourceName ?? ''"
+      :data-type="editCellColumn?.dataType ?? ''"
+      :nullable="editCellColumn?.nullable ?? true"
+      :value="editCellValue"
+      @close="editCellTarget = null"
+      @save="applyEditCell"
+    />
+
+    <ChangePreviewDialog
+      :open="editPreviewOpen"
+      :table="editability?.table ?? ''"
+      :statements="editStatements"
+      :saving="editSaving"
+      @close="editPreviewOpen = false"
+      @submit="submitEdits"
     />
   </section>
 </template>

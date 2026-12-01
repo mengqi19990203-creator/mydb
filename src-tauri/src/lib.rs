@@ -1,10 +1,16 @@
 mod backup_store;
 mod commands;
+mod conditional_update;
+mod database_search;
 mod db;
 mod history;
 mod keychain;
 mod models;
+mod navicat_nb3;
+mod query_editability;
 mod redis_client;
+mod restore_store;
+mod settings;
 mod ssh;
 mod storage;
 
@@ -31,7 +37,13 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         .item(&PredefinedMenuItem::hide_others(handle, Some("隐藏其他"))?)
         .item(&PredefinedMenuItem::show_all(handle, Some("显示全部"))?)
         .separator()
-        .item(&PredefinedMenuItem::quit(handle, Some("退出 mydb"))?)
+        // A custom quit item lets the frontend show the unified unsaved-work
+        // guard before the app exits; the predefined item exits directly.
+        .item(
+            &MenuItemBuilder::with_id("menu-quit-app", "退出 mydb")
+                .accelerator("CmdOrCtrl+Q")
+                .build(handle)?,
+        )
         .build()?;
 
     let new_connection = MenuItemBuilder::with_id("menu-new-connection", "新建连接")
@@ -43,6 +55,8 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
     let open_sql = MenuItemBuilder::with_id("menu-open-sql-file", "打开 SQL 文件…")
         .accelerator("CmdOrCtrl+O")
         .build(handle)?;
+    let sql_files_panel =
+        MenuItemBuilder::with_id("menu-sql-files-panel", "SQL 文件面板与库…").build(handle)?;
     let save_sql = MenuItemBuilder::with_id("menu-save-sql", "保存 SQL")
         .accelerator("CmdOrCtrl+S")
         .build(handle)?;
@@ -67,6 +81,8 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         MenuItemBuilder::with_id("menu-connection-transfer", "导入 / 导出连接…").build(handle)?;
     let backup_settings =
         MenuItemBuilder::with_id("menu-backup-settings", "备份计划…").build(handle)?;
+    let restore_database =
+        MenuItemBuilder::with_id("menu-restore-database", "备份与恢复…").build(handle)?;
     let execute_sql_file =
         MenuItemBuilder::with_id("menu-execute-sql-file", "执行 SQL 文件…").build(handle)?;
 
@@ -75,6 +91,9 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         .build(handle)?;
     let history = MenuItemBuilder::with_id("menu-history", "执行历史")
         .accelerator("CmdOrCtrl+Y")
+        .build(handle)?;
+    let unsaved_work = MenuItemBuilder::with_id("menu-unsaved-work", "未提交工作…")
+        .accelerator("CmdOrCtrl+Shift+U")
         .build(handle)?;
     let toggle_sidebar = CheckMenuItemBuilder::with_id("menu-toggle-sidebar", "连接侧栏")
         .accelerator("CmdOrCtrl+B")
@@ -111,6 +130,8 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         MenuItemBuilder::with_id("menu-server-activity", "服务器活动…").build(handle)?;
     let global_search =
         MenuItemBuilder::with_id("menu-global-search", "全局对象搜索…").build(handle)?;
+    let database_search =
+        MenuItemBuilder::with_id("menu-database-search", "在数据库中搜索…").build(handle)?;
     let edit_connection =
         MenuItemBuilder::with_id("menu-edit-connection", "编辑当前连接…").build(handle)?;
     let close_connection =
@@ -147,6 +168,7 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         .item(&new_query)
         .separator()
         .item(&open_sql)
+        .item(&sql_files_panel)
         .item(&execute_sql_file)
         .item(&save_sql)
         .item(&save_sql_as)
@@ -157,6 +179,7 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         .item(&export_database)
         .item(&connection_transfer)
         .item(&backup_settings)
+        .item(&restore_database)
         .separator()
         .item(&close_tab)
         .separator()
@@ -189,6 +212,7 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
     let view_menu = SubmenuBuilder::new(handle, "视图")
         .item(&refresh)
         .item(&history)
+        .item(&unsaved_work)
         .item(&command_palette)
         .separator()
         .item(&toggle_sidebar)
@@ -211,6 +235,7 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         .item(&database_docs)
         .item(&server_activity)
         .item(&global_search)
+        .item(&database_search)
         .separator()
         .item(&edit_connection)
         .item(&close_connection)
@@ -327,6 +352,7 @@ pub fn run() {
             "menu-settings" => "menu:settings",
             "menu-new-query" => "menu:new-query",
             "menu-open-sql-file" => "menu:open-sql-file",
+            "menu-sql-files-panel" => "menu:sql-files-panel",
             "menu-save-sql" => "menu:save-sql",
             "menu-save-sql-as" => "menu:save-sql-as",
             "menu-reopen-closed-tab" => "menu:reopen-closed-tab",
@@ -335,11 +361,14 @@ pub fn run() {
             "menu-export-database" => "menu:export-database",
             "menu-connection-transfer" => "menu:connection-transfer",
             "menu-backup-settings" => "menu:backup-settings",
+            "menu-restore-database" => "menu:restore-database",
             "menu-execute-sql-file" => "menu:execute-sql-file",
             "menu-close-tab" => "menu:close-tab",
             "menu-close-window" => "menu:close-window",
+            "menu-quit-app" => "menu:quit-app",
             "menu-refresh" => "menu:refresh",
             "menu-history" => "menu:history",
+            "menu-unsaved-work" => "menu:unsaved-work",
             "menu-command-palette" => "menu:command-palette",
             "menu-toggle-sidebar" => "menu:toggle-sidebar",
             "menu-toggle-objects" => "menu:toggle-objects",
@@ -354,6 +383,7 @@ pub fn run() {
             "menu-database-docs" => "menu:database-docs",
             "menu-server-activity" => "menu:server-activity",
             "menu-global-search" => "menu:global-search",
+            "menu-database-search" => "menu:database-search",
             "menu-edit-connection" => "menu:edit-connection",
             "menu-close-connection" => "menu:close-connection",
             "menu-github" => "menu:github",
@@ -428,12 +458,15 @@ pub fn run() {
             commands::list_database_objects,
             commands::list_schemas,
             commands::search_scope_objects,
+            commands::search_database_structure,
+            commands::search_database_data,
             commands::get_connection_context,
             commands::list_context_tables,
             commands::list_context_schemas,
             commands::switch_database,
             commands::switch_schema,
             commands::execute_query,
+            commands::get_query_editability,
             commands::cancel_query,
             commands::explain_query,
             commands::get_index_table,
@@ -448,6 +481,8 @@ pub fn run() {
             commands::list_scope_foreign_keys,
             commands::database_docs_snapshot,
             commands::server_overview,
+            commands::server_info,
+            commands::object_info,
             commands::server_users,
             commands::server_user_grants,
             commands::server_processes,
@@ -462,6 +497,8 @@ pub fn run() {
             commands::read_table_rows,
             commands::read_cell_hex,
             commands::apply_table_changes,
+            commands::preview_conditional_update,
+            commands::apply_conditional_update,
             commands::preview_generated_data,
             commands::generate_table_data,
             commands::cancel_generate,
@@ -495,6 +532,18 @@ pub fn run() {
             commands::write_text_file,
             commands::write_binary_file,
             commands::read_text_file,
+            commands::list_sql_directory,
+            commands::read_sql_file,
+            commands::stat_sql_file,
+            commands::search_sql_files,
+            commands::preview_restore_source,
+            commands::execute_restore,
+            commands::cancel_restore,
+            commands::backup_sqlite_database,
+            commands::dump_mongo_database,
+            commands::list_restore_history,
+            commands::delete_restore_history,
+            commands::clear_restore_history,
             commands::quit_app,
             commands::import_csv,
             commands::import_json,
@@ -503,6 +552,10 @@ pub fn run() {
             commands::cancel_import,
             commands::list_history,
             commands::clear_history,
+            commands::delete_history_entry,
+            commands::clear_history_for_connection,
+            commands::get_history_retention_limit,
+            commands::set_history_retention_limit,
             commands::redis_ping,
             commands::redis_databases,
             commands::redis_select_database,
@@ -522,6 +575,7 @@ pub fn run() {
             commands::redis_zset_set,
             commands::redis_zset_remove,
             commands::redis_command,
+            commands::redis_slowlog_get,
             commands::mongo_list_databases,
             commands::mongo_list_collections,
             commands::mongo_find_documents,

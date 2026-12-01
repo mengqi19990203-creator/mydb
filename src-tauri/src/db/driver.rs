@@ -116,6 +116,9 @@ pub trait DatabaseDriver: Send + Sync {
         Err("当前连接不支持删除该对象".to_string())
     }
     async fn execute(&self, sql: &str, max_rows: usize) -> Result<QueryResult, String>;
+    /// Releases pooled connections so the caller can move or replace the
+    /// underlying database file (SQLite restore).
+    async fn close(&self) {}
     /// Opens a dedicated connection for an interactive transaction.
     async fn open_session(&self) -> Result<Box<dyn DatabaseSession>, String> {
         Err("当前连接不支持手动事务".to_string())

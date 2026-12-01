@@ -969,15 +969,14 @@ pub async fn mongo_rename_collection(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn mongo_collection_stats(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    connection_id: String,
-    database: String,
-    collection: String,
+pub(crate) async fn collection_stats(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    collection: &str,
 ) -> Result<crate::models::MongoCollectionStats, String> {
-    let client = client_for(&app, &state, &connection_id).await?;
+    let client = client_for(app, state, connection_id).await?;
     let stats = tokio::time::timeout(
         Duration::from_secs(10),
         client
@@ -1040,6 +1039,17 @@ pub async fn mongo_collection_stats(
         validator,
         read_only: stats.get_bool("readOnly").ok(),
     })
+}
+
+#[tauri::command]
+pub async fn mongo_collection_stats(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> Result<crate::models::MongoCollectionStats, String> {
+    collection_stats(&app, state.inner(), &connection_id, &database, &collection).await
 }
 
 fn mongo_regex_escape(value: &str) -> String {

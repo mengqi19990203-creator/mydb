@@ -133,6 +133,10 @@ impl DatabaseSession for SqliteSession {
 
 #[async_trait]
 impl DatabaseDriver for SqliteDriver {
+    async fn close(&self) {
+        self.pool.close().await;
+    }
+
     async fn test_connection(&self) -> Result<(), String> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)

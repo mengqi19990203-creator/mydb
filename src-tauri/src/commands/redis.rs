@@ -1,6 +1,6 @@
 use super::{AppState, connection_read_only};
 use crate::redis_client::{
-    self, RedisCommandResult, RedisDatabases, RedisKeyDetail, RedisScanResult,
+    self, RedisCommandResult, RedisDatabases, RedisKeyDetail, RedisScanResult, RedisSlowlogEntry,
 };
 use crate::storage;
 use ::redis::aio::MultiplexedConnection;
@@ -49,16 +49,31 @@ const READ_COMMANDS: &[&str] = &[
     "COMMAND",
     "MEMORY",
     "OBJECT",
+    "SLOWLOG",
 ];
 
 fn ensure_read_only_redis(command: &str) -> Result<(), String> {
-    let first = command
-        .split_whitespace()
+    let mut tokens = command.split_whitespace();
+    let first = tokens
         .next()
         .unwrap_or("")
         .trim_matches('"')
         .trim_matches('\'')
         .to_ascii_uppercase();
+    let second = tokens
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_uppercase();
+    // SLOWLOG is read-only for GET / LEN / HELP only; RESET mutates the
+    // slowlog and must stay blocked on read-only connections.
+    if first == "SLOWLOG" {
+        return match second.as_str() {
+            "" | "GET" | "LEN" | "HELP" => Ok(()),
+            _ => Err(format!("只读模式不允许 Redis 写命令：SLOWLOG {second}")),
+        };
+    }
     if READ_COMMANDS.contains(&first.as_str()) {
         Ok(())
     } else {
@@ -394,4 +409,28 @@ pub async fn redis_command(
     }
     let mut connection = redis_connection(&app, &state, &connection_id).await?;
     redis_client::run_command(&mut connection, &command).await
+}
+
+#[tauri::command]
+pub async fn redis_slowlog_get(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    count: usize,
+) -> Result<Vec<RedisSlowlogEntry>, String> {
+    let mut connection = redis_connection(&app, &state, &connection_id).await?;
+    redis_client::slowlog_get(&mut connection, count).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_read_only_redis;
+
+    #[test]
+    fn read_only_allows_slowlog_reads_but_not_reset() {
+        assert!(ensure_read_only_redis("SLOWLOG GET 10").is_ok());
+        assert!(ensure_read_only_redis("slowlog len").is_ok());
+        assert!(ensure_read_only_redis("SLOWLOG HELP").is_ok());
+        assert!(ensure_read_only_redis("SLOWLOG RESET").is_err());
+    }
 }

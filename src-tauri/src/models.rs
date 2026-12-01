@@ -288,6 +288,26 @@ pub struct QueryResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QueryEditColumn {
+    pub result_name: String,
+    pub source_name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryEditability {
+    pub editable: bool,
+    pub reason: Option<String>,
+    pub table: Option<String>,
+    pub columns: Vec<QueryEditColumn>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExplainResult {
     pub driver: String,
     pub statement: String,
@@ -778,6 +798,120 @@ pub struct BackupRunSummary {
     pub next_run: Option<String>,
 }
 
+/// One entry in `restore-history.json`. `applied` is the number of statements
+/// (SQL) or documents (MongoDB dump) already applied; `nextIndex` tells the
+/// executor where to resume.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreRecord {
+    pub id: String,
+    pub connection_id: String,
+    pub connection_name: String,
+    pub source_path: String,
+    /// `sql` / `nb3` / `sqlite` / `mongo-dump`.
+    pub source_kind: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// `running` / `success` / `failed` / `cancelled`.
+    pub status: String,
+    pub applied: u64,
+    pub total: Option<u64>,
+    /// First unfinished statement (SQL / nb3) or document (MongoDB dump).
+    pub next_index: u64,
+    pub can_resume: bool,
+    pub error: Option<String>,
+    /// Safety copy created before a destructive SQLite restore.
+    pub safety_backup: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSourceObject {
+    pub name: String,
+    pub kind: String,
+    pub rows: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSourcePreview {
+    pub path: String,
+    /// `sql` / `nb3` / `sqlite` / `mongo-dump`.
+    pub kind: String,
+    pub driver: String,
+    pub size_bytes: u64,
+    pub statement_count: Option<usize>,
+    pub total_rows: Option<u64>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub source_driver: Option<String>,
+    pub objects: Vec<RestoreSourceObject>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RestoreOptions {
+    /// Stop at the first failed statement / document batch.
+    pub stop_on_error: bool,
+    /// Wrap the whole SQL script in a transaction where the driver supports it.
+    pub use_transaction: bool,
+    /// MongoDB: drop each collection before loading it.
+    pub drop_existing: bool,
+    /// MongoDB: recreate the archived indexes after loading.
+    pub restore_indexes: bool,
+    /// MongoDB: documents per insertMany batch.
+    pub batch_size: u32,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        Self {
+            stop_on_error: true,
+            use_transaction: false,
+            drop_existing: false,
+            restore_indexes: true,
+            batch_size: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreProgress {
+    pub operation_id: Option<String>,
+    pub stage: String,
+    pub message: String,
+    pub object: Option<String>,
+    pub index: u64,
+    pub total: Option<u64>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSummary {
+    pub record: RestoreRecord,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoDumpSummary {
+    pub path: String,
+    pub database: String,
+    pub collections: usize,
+    pub documents: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqliteBackupSummary {
+    pub path: String,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectVariant {
@@ -916,6 +1050,20 @@ pub struct TableChangeResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConditionalUpdatePreview {
+    pub count: u64,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConditionalUpdateResult {
+    pub affected: u64,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SchemaApplyResult {
     pub applied: usize,
     pub total: usize,
@@ -1003,6 +1151,55 @@ pub struct ServerProcess {
     pub info: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfoField {
+    pub label: String,
+    pub value: String,
+    /// One of text / bytes / count / duration / status. Drives frontend
+    /// formatting; values stay raw so they can be copied and localized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfoSection {
+    pub id: String,
+    pub title: String,
+    pub fields: Vec<InfoField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    pub driver: String,
+    pub connection_name: String,
+    /// Host / port or file path; never contains passwords or secrets.
+    pub target: String,
+    pub scope: String,
+    pub read_only: bool,
+    pub generated_at: String,
+    pub sections: Vec<InfoSection>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectInfo {
+    pub driver: String,
+    pub kind: String,
+    pub name: String,
+    pub scope: String,
+    pub generated_at: String,
+    pub sections: Vec<InfoSection>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferTable {
@@ -1063,4 +1260,51 @@ pub struct ScopeSearchHit {
     pub kind: String,
     pub column: Option<String>,
     pub owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureSearchHit {
+    pub schema: Option<String>,
+    pub table_name: String,
+    pub table_type: String,
+    pub column_name: Option<String>,
+    pub column_comment: Option<String>,
+    pub table_comment: Option<String>,
+    pub matched_in: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSearchRowHit {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub row: Vec<Value>,
+    pub matched_columns: Vec<String>,
+    pub filter: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSearchTableGroup {
+    pub table: String,
+    pub table_type: String,
+    pub rows: Vec<DatabaseSearchRowHit>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSearchError {
+    pub table: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSearchResult {
+    pub groups: Vec<DatabaseSearchTableGroup>,
+    pub errors: Vec<DatabaseSearchError>,
+    pub scanned: usize,
+    pub truncated: bool,
 }

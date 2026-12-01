@@ -10,6 +10,7 @@ import type {
   ConnectionContext,
   ConnectionGroupInfo,
   DatabaseExportOptions,
+  DatabaseSearchResult,
   DatabaseDocsSnapshot,
   DatabaseExportSummary,
   DatabaseObjects,
@@ -24,34 +25,52 @@ import type {
   ImportOptions,
   ImportPreview,
   ImportSummary,
+  ObjectInfo,
   ObjectVariant,
   PendingTableChange,
+  QueryEditability,
   QueryResult,
   RedisCommandResult,
   RedisDatabases,
+  RedisSlowlogEntry,
   RedisKeyDetail,
   RedisScanResult,
   SchemaDiff,
   SchemaApplyResult,
   ScopeSearchHit,
   ScopeTableColumns,
+  StructureSearchHit,
   ScriptOptions,
   ScopeForeignKey,
+  ServerInfo,
   ServerOverview,
   ServerProcess,
   ServerUser,
   ServerUserDetail,
+  ConditionalUpdatePreview,
+  ConditionalUpdateRequest,
+  ConditionalUpdateResult,
+  SqlFileContent,
+  SqlFileEntry,
   SqlFilePreview,
+  SqlFileSearchResult,
+  SqlFileStat,
   SqlScriptSummary,
   TableChangeResult,
   TableDataDiff,
   MongoCollectionInfo,
   MongoCollectionStats,
   MongoDocumentPage,
+  MongoDumpSummary,
   MongoGridFsFile,
   MongoIndexInfo,
   MongoRoleInfo,
   MongoUserInfo,
+  RestoreOptions,
+  RestoreRecord,
+  RestoreSourcePreview,
+  RestoreSummary,
+  SqliteBackupSummary,
   TableInfo,
   TableRows,
   TableSort,
@@ -288,6 +307,7 @@ export function executeQuery(
   maxRows = 1000,
   operationId?: string,
   historySql?: string,
+  recordHistory = true,
 ): Promise<QueryResult> {
   return invoke("execute_query", {
     connectionId,
@@ -295,6 +315,19 @@ export function executeQuery(
     maxRows,
     operationId: operationId ?? null,
     historySql: historySql ?? null,
+    recordHistory,
+  });
+}
+
+export function getQueryEditability(
+  connectionId: string,
+  sql: string,
+  resultColumns: string[],
+): Promise<QueryEditability> {
+  return invoke("get_query_editability", {
+    connectionId,
+    sql,
+    resultColumns,
   });
 }
 
@@ -319,6 +352,42 @@ export function searchScopeObjects(
   query: string,
 ): Promise<ScopeSearchHit[]> {
   return invoke("search_scope_objects", { connectionId, query });
+}
+
+export function searchDatabaseStructure(
+  connectionId: string,
+  database: string | null,
+  schema: string | null,
+  term: string,
+  limit = 200,
+): Promise<StructureSearchHit[]> {
+  return invoke("search_database_structure", {
+    connectionId,
+    database,
+    schema,
+    term,
+    limit,
+  });
+}
+
+export function searchDatabaseData(
+  connectionId: string,
+  database: string | null,
+  schema: string | null,
+  tables: string[],
+  term: string,
+  perTableLimit = 20,
+  rowBudget = 2000,
+): Promise<DatabaseSearchResult> {
+  return invoke("search_database_data", {
+    connectionId,
+    database,
+    schema,
+    tables,
+    term,
+    perTableLimit,
+    rowBudget,
+  });
 }
 
 export function beginTransaction(
@@ -415,6 +484,36 @@ export function applyTableChanges(
     connectionId,
     table,
     changes,
+  });
+}
+
+export function previewConditionalUpdate(
+  request: ConditionalUpdateRequest,
+): Promise<ConditionalUpdatePreview> {
+  return invoke("preview_conditional_update", {
+    connectionId: request.connectionId,
+    table: request.table,
+    database: request.database ?? null,
+    schema: request.schema ?? null,
+    column: request.column,
+    value: request.value ?? null,
+    useNull: request.useNull,
+    whereClause: request.whereClause,
+  });
+}
+
+export function applyConditionalUpdate(
+  request: ConditionalUpdateRequest,
+): Promise<ConditionalUpdateResult> {
+  return invoke("apply_conditional_update", {
+    connectionId: request.connectionId,
+    table: request.table,
+    database: request.database ?? null,
+    schema: request.schema ?? null,
+    column: request.column,
+    value: request.value ?? null,
+    useNull: request.useNull,
+    whereClause: request.whereClause,
   });
 }
 
@@ -577,6 +676,27 @@ export function alterTableColumn(
 
 export function serverOverview(connectionId: string): Promise<ServerOverview> {
   return invoke("server_overview", { connectionId });
+}
+
+export function serverInfo(
+  connectionId: string,
+  scope?: string | null,
+): Promise<ServerInfo> {
+  return invoke("server_info", { connectionId, scope: scope ?? null });
+}
+
+export function objectInfo(
+  connectionId: string,
+  kind: string,
+  name: string,
+  scope?: string | null,
+): Promise<ObjectInfo> {
+  return invoke("object_info", {
+    connectionId,
+    kind,
+    name,
+    scope: scope ?? null,
+  });
 }
 
 export function transferTableData(
@@ -804,6 +924,68 @@ export function cancelSqlScript(operationId: string): Promise<void> {
   return invoke("cancel_sql_script", { operationId });
 }
 
+export function previewRestoreSource(
+  connectionId: string,
+  path: string,
+): Promise<RestoreSourcePreview> {
+  return invoke("preview_restore_source", { connectionId, path });
+}
+
+export function executeRestore(
+  connectionId: string,
+  path: string,
+  startIndex: number | null,
+  options: RestoreOptions,
+  operationId: string,
+): Promise<RestoreSummary> {
+  return invoke("execute_restore", {
+    connectionId,
+    path,
+    startIndex,
+    options,
+    operationId,
+  });
+}
+
+export function cancelRestore(operationId: string): Promise<void> {
+  return invoke("cancel_restore", { operationId });
+}
+
+export function backupSqliteDatabase(
+  connectionId: string,
+  targetPath: string,
+): Promise<SqliteBackupSummary> {
+  return invoke("backup_sqlite_database", {
+    connectionId,
+    targetPath,
+    operationId: null,
+  });
+}
+
+export function dumpMongoDatabase(
+  connectionId: string,
+  targetDir: string,
+  operationId: string,
+): Promise<MongoDumpSummary> {
+  return invoke("dump_mongo_database", {
+    connectionId,
+    targetDir,
+    operationId,
+  });
+}
+
+export function listRestoreHistory(): Promise<RestoreRecord[]> {
+  return invoke("list_restore_history");
+}
+
+export function deleteRestoreHistory(id: string): Promise<void> {
+  return invoke("delete_restore_history", { id });
+}
+
+export function clearRestoreHistory(): Promise<void> {
+  return invoke("clear_restore_history");
+}
+
 export function maintainTable(
   connectionId: string,
   table: string,
@@ -890,6 +1072,26 @@ export function writeBinaryFile(
 
 export function readTextFile(path: string): Promise<string> {
   return invoke("read_text_file", { path });
+}
+
+export function listSqlDirectory(path: string): Promise<SqlFileEntry[]> {
+  return invoke("list_sql_directory", { path });
+}
+
+export function readSqlFile(path: string): Promise<SqlFileContent> {
+  return invoke("read_sql_file", { path });
+}
+
+export function statSqlFile(path: string): Promise<SqlFileStat> {
+  return invoke("stat_sql_file", { path });
+}
+
+export function searchSqlFiles(
+  root: string,
+  query: string,
+  limit?: number,
+): Promise<SqlFileSearchResult> {
+  return invoke("search_sql_files", { root, query, limit: limit ?? null });
 }
 
 export function quitApp(): Promise<void> {
@@ -1021,6 +1223,22 @@ export function listHistory(): Promise<HistoryEntry[]> {
 
 export function clearHistory(): Promise<void> {
   return invoke("clear_history");
+}
+
+export function deleteHistoryEntry(id: string): Promise<void> {
+  return invoke("delete_history_entry", { id });
+}
+
+export function clearHistoryForConnection(connectionId: string): Promise<void> {
+  return invoke("clear_history_for_connection", { connectionId });
+}
+
+export function getHistoryRetentionLimit(): Promise<number> {
+  return invoke("get_history_retention_limit");
+}
+
+export function setHistoryRetentionLimit(limit: number): Promise<void> {
+  return invoke("set_history_retention_limit", { limit });
 }
 
 export function redisPing(connectionId: string): Promise<string> {
@@ -1183,6 +1401,13 @@ export function redisCommand(
   command: string,
 ): Promise<RedisCommandResult> {
   return invoke("redis_command", { connectionId, command });
+}
+
+export function redisSlowlogGet(
+  connectionId: string,
+  count: number,
+): Promise<RedisSlowlogEntry[]> {
+  return invoke("redis_slowlog_get", { connectionId, count });
 }
 
 // ---------- MongoDB ----------

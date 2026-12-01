@@ -18,6 +18,7 @@ export type AppActionIcon =
   | "close"
   | "play"
   | "check"
+  | "warning"
   | "more";
 
 export interface AppAction {

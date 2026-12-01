@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import AiSqlDialog from "./AiSqlDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import Icon from "./Icon.vue";
+import RedisSlowlogDialog from "./RedisSlowlogDialog.vue";
 import * as api from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
 import type {
@@ -20,6 +21,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   "database-change": [database: string];
+  "key-change": [key: { database: string; key: string } | null];
   "open-settings": [];
 }>();
 
@@ -63,6 +65,17 @@ const scanning = ref(false);
 const loadingMore = ref(false);
 const scanError = ref("");
 const selectedKey = ref<string | null>(null);
+watch([selectedKey, currentDatabase], () => {
+  emit(
+    "key-change",
+    selectedKey.value
+      ? {
+          database: databaseLabelFor(currentDatabase.value),
+          key: selectedKey.value,
+        }
+      : null,
+  );
+});
 const detail = ref<RedisKeyDetail | null>(null);
 const detailLoading = ref(false);
 const detailError = ref("");
@@ -76,6 +89,7 @@ const output = ref("");
 const commandError = ref("");
 const commandRunning = ref(false);
 const commandElapsed = ref(0);
+const slowlogOpen = ref(false);
 const aiOpen = ref(false);
 const aiInitialMode = ref<"fix" | undefined>(undefined);
 const aiCommand = ref("");
@@ -1144,6 +1158,14 @@ onBeforeUnmount(() => {
           <div class="spacer"></div>
           <button
             class="button ghost compact"
+            title="查看当前节点的 Redis 慢日志（只读）"
+            @click="slowlogOpen = true"
+          >
+            <Icon name="clock" :size="13" />
+            慢日志
+          </button>
+          <button
+            class="button ghost compact"
             title="AI 助手（基于当前 key / 类型，不发送值）"
             @click="openRedisAi"
           >
@@ -1229,6 +1251,14 @@ onBeforeUnmount(() => {
     <div v-if="toast" class="grid-toast" role="status" aria-live="polite">
       {{ toast }}
     </div>
+    <RedisSlowlogDialog
+      :open="slowlogOpen"
+      :connection-id="connectionId"
+      :connection-name="connectionName"
+      :database="databaseLabel"
+      :cluster="clusterMode"
+      @close="slowlogOpen = false"
+    />
     <AiSqlDialog
       :open="aiOpen"
       :sql="aiCommand"

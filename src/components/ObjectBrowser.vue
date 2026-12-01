@@ -142,6 +142,8 @@ function collapseAllObjects() {
   flashToast("已折叠全部对象");
 }
 
+defineExpose({ locateActiveObject });
+
 function locateCurrentScope() {
   if (props.activeDatabase) {
     expandedDatabase.value = props.activeDatabase;

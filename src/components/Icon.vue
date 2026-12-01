@@ -16,6 +16,7 @@ type IconName =
   | "structure"
   | "trash"
   | "download"
+  | "image"
   | "upload"
   | "key"
   | "more"
@@ -130,6 +131,11 @@ defineProps<{
     </template>
     <template v-else-if="name === 'download'">
       <path d="M12 3v12M7 10l5 5 5-5M4 21h16" />
+    </template>
+    <template v-else-if="name === 'image'">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="8.5" cy="9.5" r="1.5" />
+      <path d="m4 17 5-5 4 4 3-3 4 4" />
     </template>
     <template v-else-if="name === 'upload'">
       <path d="M12 21V9M7 14l5-5 5 5M4 3h16" />

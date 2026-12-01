@@ -291,4 +291,4 @@ mydb/
 
 ## 参考与许可
 
-架构思路参考 [DBX](https://github.com/t8y2/dbx)（Apache-2.0），本项目为独立实现，不包含 DBX 源码。项目使用 Apache-2.0 许可证，见 [LICENSE](LICENSE)。Excel 读取使用 [calamine](https://github.com/tafia/calamine)（MIT）。
+架构思路参考 [DBX](https://github.com/t8y2/dbx)（Apache-2.0）；少量经明确标注的派生代码也来自 DBX，派生文件与改动说明见 [NOTICE](NOTICE)。项目使用 Apache-2.0 许可证，见 [LICENSE](LICENSE)。Excel 读取使用 [calamine](https://github.com/tafia/calamine)（MIT）。

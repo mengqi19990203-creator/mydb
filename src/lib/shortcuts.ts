@@ -58,6 +58,7 @@ export const SHORTCUTS: ShortcutEntry[] = [
     context: "查询标签",
   },
   { scope: "global", action: "执行历史", keys: "Mod+Y" },
+  { scope: "global", action: "未提交工作", keys: "Shift+Mod+U" },
   { scope: "global", action: "撤销", keys: "Mod+Z" },
   { scope: "global", action: "重做", keys: "Shift+Mod+Z" },
   { scope: "global", action: "剪切", keys: "Mod+X" },

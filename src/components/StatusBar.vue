@@ -23,6 +23,11 @@ const props = defineProps<{
   inTransaction?: boolean;
   running?: boolean;
   error?: string | null;
+  unsavedWorkCount?: number;
+}>();
+
+const emit = defineEmits<{
+  "open-unsaved-work": [];
 }>();
 
 function redisDatabaseLabel(value: string): string {
@@ -118,6 +123,15 @@ const stateLabel = computed(() => {
         <span class="status-dot" :class="connectionStatus ?? 'idle'"></span>
         {{ stateLabel }}
       </span>
+      <button
+        v-if="unsavedWorkCount"
+        class="status-unsaved"
+        type="button"
+        title="查看并处理未提交工作"
+        @click="emit('open-unsaved-work')"
+      >
+        {{ unsavedWorkCount }} 项未提交
+      </button>
       <span v-if="inTransaction" class="status-transaction">
         事务中 · 未提交
       </span>

@@ -8,6 +8,7 @@ import CommandPalette from "./components/CommandPalette.vue";
 import ConnectionDialog from "./components/ConnectionDialog.vue";
 import ConnectionTransferDialog from "./components/ConnectionTransferDialog.vue";
 import BackupSettingsDialog from "./components/BackupSettingsDialog.vue";
+import RestoreDialog from "./components/RestoreDialog.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import CreateTableDialog from "./components/CreateTableDialog.vue";
 import CreateDatabaseDialog from "./components/CreateDatabaseDialog.vue";
@@ -19,11 +20,11 @@ import DataSyncDialog from "./components/DataSyncDialog.vue";
 import DataTransferDialog from "./components/DataTransferDialog.vue";
 import DatabaseDocsDialog from "./components/DatabaseDocsDialog.vue";
 import DatabaseExportDialog from "./components/DatabaseExportDialog.vue";
+import DatabaseSearchDialog from "./components/DatabaseSearchDialog.vue";
 import DriverIcon from "./components/DriverIcon.vue";
 import ErDiagram from "./components/ErDiagram.vue";
 import GenerateDataDialog from "./components/GenerateDataDialog.vue";
 import GlobalSearchDialog from "./components/GlobalSearchDialog.vue";
-import HistoryPanel from "./components/HistoryPanel.vue";
 import HomeView from "./components/HomeView.vue";
 import Icon from "./components/Icon.vue";
 import ImportWizardDialog from "./components/ImportWizardDialog.vue";
@@ -34,18 +35,21 @@ import PromptDialog from "./components/PromptDialog.vue";
 import QueryBuilderDialog from "./components/QueryBuilderDialog.vue";
 import QueryWorkspace from "./components/QueryWorkspace.vue";
 import RedisWorkspace from "./components/RedisWorkspace.vue";
+import RightDock from "./components/RightDock.vue";
 import ResizeHandle from "./components/ResizeHandle.vue";
 import SchemaSyncDialog from "./components/SchemaSyncDialog.vue";
 import ServerActivityDialog from "./components/ServerActivityDialog.vue";
 import SettingsDialog from "./components/SettingsDialog.vue";
 import ShortcutHelpDialog from "./components/ShortcutHelpDialog.vue";
 import SqlFileExecuteDialog from "./components/SqlFileExecuteDialog.vue";
+import SqlFilesDialog from "./components/SqlFilesDialog.vue";
 import SqlParametersDialog from "./components/SqlParametersDialog.vue";
 import SqlFormatSettingsDialog from "./components/SqlFormatSettingsDialog.vue";
 import SqlSnippetDialog from "./components/SqlSnippetDialog.vue";
 import StatusBar from "./components/StatusBar.vue";
 import TableDataView from "./components/TableDataView.vue";
 import TableStructureView from "./components/TableStructureView.vue";
+import UnsavedWorkDialog from "./components/UnsavedWorkDialog.vue";
 import WorkspaceStart from "./components/WorkspaceStart.vue";
 import * as api from "./lib/api";
 import type { ConnectionInfoFormat } from "./lib/api";
@@ -150,6 +154,12 @@ import {
   summarizeConnectionError,
 } from "./lib/connection-health";
 import type { SqlNavigationPayload } from "./lib/sql-navigation";
+import {
+  loadRightDockTab,
+  saveRightDockTab,
+  type DockObject,
+  type RightDockTab,
+} from "./lib/right-dock";
 import type {
   ConnectionConfig,
   ConnectionGroupInfo,
@@ -159,6 +169,11 @@ import type {
   QueryResult,
   ScopeTableColumns,
   TableInfo,
+  UnsavedRunningQueryItem,
+  UnsavedSqlFileItem,
+  UnsavedTableDataItem,
+  UnsavedTransactionItem,
+  UnsavedWorkCounts,
 } from "./lib/types";
 
 interface SavePayload {
@@ -306,9 +321,13 @@ interface QueryTab {
   filePath: string | null;
   /// SQL snapshot taken when the file was opened or last saved.
   savedSql: string | null;
+  /// On-disk modification time of `filePath`; `-1` means the file is gone.
+  fileMtime: number | null;
   /// Currently selected editor text; run uses it instead of the whole tab.
   selectedSql: string;
   result: QueryResult | null;
+  /// SQL text that produced `result`; drives query-result editing analysis.
+  resultSql: string | null;
   /// Multiple results produced by one editor run (one entry per statement).
   resultSets: QueryResult[];
   resultSetIndex: number;
@@ -326,6 +345,10 @@ interface QueryTab {
   showExplain: boolean;
   inTransaction: boolean;
   transactionBusy: boolean;
+  /// When the current manual transaction was started (epoch ms).
+  transactionStartedAt: number | null;
+  /// When the current run/explain was started (epoch ms).
+  runStartedAt: number | null;
   /// Session-only result snapshots; never persisted to localStorage.
   pinnedResults: PinnedQueryResult[];
   activePinId: string | null;
@@ -398,29 +421,55 @@ let tableSequence = 0;
 let erSequence = 0;
 const tableTabs = ref<TableTab[]>([]);
 const erTabs = ref<ErTab[]>([]);
-const tableDataRefs = new Map<
-  string,
-  {
-    hasPendingChanges: boolean;
-    submitPendingChanges: () => Promise<boolean>;
-    discardPendingChanges: () => void;
-  }
->();
+interface TableDataHandle {
+  hasPendingChanges: boolean;
+  pendingCount: number;
+  submitError: string | null;
+  submitPendingChanges: () => Promise<boolean>;
+  discardPendingChanges: () => void;
+}
+
+const tableDataRefs = new Map<string, TableDataHandle>();
+/// Pending row edits per table tab, mirrored out of TableDataView so the
+/// unsaved-work dialog and the window close guard can see background tabs.
+const tablePendingCounts = reactive(new Map<string, number>());
 
 function setTableDataRef(tabId: string, instance: unknown) {
   if (instance) {
-    tableDataRefs.set(
-      tabId,
-      instance as {
-        hasPendingChanges: boolean;
-        submitPendingChanges: () => Promise<boolean>;
-        discardPendingChanges: () => void;
-      },
-    );
+    const handle = instance as TableDataHandle;
+    tableDataRefs.set(tabId, handle);
+    tablePendingCounts.set(tabId, handle.pendingCount ?? 0);
   } else {
     tableDataRefs.delete(tabId);
+    tablePendingCounts.delete(tabId);
   }
 }
+
+function onTablePendingCount(tabId: string, count: number) {
+  if (!tableTabs.value.some((tab) => tab.id === tabId)) return;
+  tablePendingCounts.set(tabId, count);
+}
+
+function refreshTablePendingCounts() {
+  for (const tab of tableTabs.value) {
+    const handle = tableDataRefs.get(tab.id);
+    if (!handle) continue;
+    tablePendingCounts.set(tab.id, handle.pendingCount ?? 0);
+  }
+}
+
+watch(
+  () => tableTabs.value.map((tab) => tab.id),
+  (ids) => {
+    const alive = new Set(ids);
+    for (const key of [...tablePendingCounts.keys()]) {
+      if (!alive.has(key)) tablePendingCounts.delete(key);
+    }
+    for (const key of [...tableDataRefs.keys()]) {
+      if (!alive.has(key)) tableDataRefs.delete(key);
+    }
+  },
+);
 const tabStrip = ref<HTMLElement | null>(null);
 const tabScrollLeft = ref(false);
 const tabScrollRight = ref(false);
@@ -430,6 +479,7 @@ const dataTransferOpen = ref(false);
 const createObjectOpen = ref(false);
 const connectionTransferOpen = ref(false);
 const globalSearchOpen = ref(false);
+const databaseSearchOpen = ref(false);
 const createObjectKind = ref<"view" | "procedure" | "function" | "trigger">(
   "view",
 );
@@ -551,6 +601,9 @@ const generateTarget = ref<{
   tableKind: string;
 } | null>(null);
 const backupSettingsOpen = ref(false);
+const restoreOpen = ref(false);
+const restoreInitialPath = ref<string | null>(null);
+const restoreInitialConnectionId = ref<string | null>(null);
 const serverActivityOpen = ref(false);
 const databaseExportScope = ref<{
   connectionId: string;
@@ -584,8 +637,10 @@ function createQueryTab(
     sql: "SELECT 1;",
     filePath: null,
     savedSql: null,
+    fileMtime: null,
     selectedSql: "",
     result: null,
+    resultSql: null,
     resultSets: [],
     resultSetIndex: 0,
     batchError: null,
@@ -600,6 +655,8 @@ function createQueryTab(
     showExplain: false,
     inTransaction: false,
     transactionBusy: false,
+    transactionStartedAt: null,
+    runStartedAt: null,
     pinnedResults: [],
     activePinId: null,
     parameterCount: 0,
@@ -832,6 +889,34 @@ function selectResultSetOnTab(tab: QueryTab, index: number) {
 
 function selectActiveResultSet(index: number) {
   if (activeTab.value) selectResultSetOnTab(activeTab.value, index);
+}
+
+/// Applies committed query-result edits to the tab that produced them.
+/// Rows are patched in place so grid widths, sorting, filters and hidden
+/// columns survive; deleted rows are removed after all updates are applied.
+function applyResultEdits(payload: {
+  tabId: string;
+  updates: Array<{ rowIndex: number; values: Array<[number, unknown]> }>;
+  deleted: number[];
+}) {
+  const tab = tabs.value.find((item) => item.id === payload.tabId);
+  const target = tab?.result;
+  if (!target) return;
+  for (const update of payload.updates) {
+    const row = target.rows[update.rowIndex];
+    if (!row) continue;
+    for (const [colIndex, value] of update.values) {
+      row[colIndex] = value;
+    }
+  }
+  if (payload.deleted.length) {
+    const removed = new Set(payload.deleted);
+    target.rows = target.rows.filter((_, index) => !removed.has(index));
+  }
+  if (tab) {
+    tab.error = null;
+  }
+  status.value = `已提交结果编辑：${payload.updates.length} 行更新 · ${payload.deleted.length} 行删除`;
 }
 
 function selectSplitResultSet(index: number) {
@@ -1127,6 +1212,296 @@ const running = computed<boolean>({
 });
 
 const status = ref("就绪");
+
+interface LastQueryExecution {
+  /// Executable SQL after parameter substitution.
+  sql: string;
+  /// Editor content at execution time, used to detect later edits.
+  tabSql: string;
+  parameterCount: number;
+  usingSelection: boolean;
+}
+
+/// Last successful single-statement execution per query tab. Silent
+/// auto-refresh reuses the final SQL and never opens the parameter dialog.
+const lastExecutions = reactive<Record<string, LastQueryExecution>>({});
+
+const AUTO_REFRESH_DEFAULT_INTERVAL = 10;
+const AUTO_REFRESH_MAX_FAILURES = 3;
+const AUTO_REFRESH_READ_ONLY_SQL =
+  /^(select|with|show|explain|describe|desc|pragma)\b/i;
+
+const autoRefresh = reactive({
+  tabId: null as string | null,
+  enabled: false,
+  intervalSeconds: AUTO_REFRESH_DEFAULT_INTERVAL,
+  loading: false,
+  loadingTabId: null as string | null,
+  failures: 0,
+  lastError: "",
+  lastRefreshAt: 0,
+});
+let autoRefreshTimer = 0;
+let autoRefreshGeneration = 0;
+
+function formatAutoRefreshInterval(seconds: number): string {
+  return seconds < 60 ? `${seconds} 秒` : `${Math.round(seconds / 60)} 分钟`;
+}
+
+function clearAutoRefreshTimer() {
+  if (!autoRefreshTimer) return;
+  window.clearTimeout(autoRefreshTimer);
+  autoRefreshTimer = 0;
+}
+
+function stripLeadingSqlComments(value: string): string {
+  let text = value.trimStart();
+  for (;;) {
+    if (text.startsWith("--")) {
+      const end = text.indexOf("\n");
+      if (end < 0) return "";
+      text = text.slice(end + 1).trimStart();
+      continue;
+    }
+    if (text.startsWith("/*")) {
+      const end = text.indexOf("*/");
+      if (end < 0) return "";
+      text = text.slice(end + 2).trimStart();
+      continue;
+    }
+    return text;
+  }
+}
+
+/// Empty when the tab can be refreshed silently, otherwise the user-facing
+/// reason the auto-refresh / refresh buttons are unavailable.
+function autoRefreshReasonFor(tab: QueryTab | null): string {
+  if (!tab) return "没有活动的查询标签";
+  if (tab.running) return "查询执行中";
+  if (tab.explainLoading) return "执行计划生成中";
+  if (tab.showExplain) return "执行计划视图下不可刷新";
+  if (tab.activePinId) return "固定结果视图下不可刷新";
+  if (tab.inTransaction) return "事务中不可自动刷新";
+  if (tab.resultSets.length > 1) return "多语句结果不可自动刷新";
+  if (tab.error) return "当前查询失败，请重新运行";
+  if (!tab.result || !tab.result.isQuery) return "当前没有可刷新的查询结果";
+  const last = lastExecutions[tab.id];
+  if (!last) return "尚未执行可刷新的查询";
+  if (tab.sql !== last.tabSql) return "SQL 已修改，请重新运行";
+  if (!AUTO_REFRESH_READ_ONLY_SQL.test(stripLeadingSqlComments(last.sql))) {
+    return "仅支持只读查询自动刷新";
+  }
+  return "";
+}
+
+const autoRefreshEnabled = computed(
+  () =>
+    autoRefresh.enabled &&
+    autoRefresh.tabId !== null &&
+    autoRefresh.tabId === activeTabId.value,
+);
+const autoRefreshLoading = computed(
+  () =>
+    autoRefresh.loading &&
+    autoRefresh.loadingTabId !== null &&
+    autoRefresh.loadingTabId === activeTabId.value,
+);
+const autoRefreshFailureCount = computed(() =>
+  autoRefresh.tabId !== null && autoRefresh.tabId === activeTabId.value
+    ? autoRefresh.failures
+    : 0,
+);
+const autoRefreshDisabledReason = computed(() =>
+  autoRefreshReasonFor(activeTab.value),
+);
+
+function stopAutoRefresh(message?: string) {
+  const wasEnabled = autoRefresh.enabled;
+  autoRefreshGeneration += 1;
+  clearAutoRefreshTimer();
+  autoRefresh.enabled = false;
+  autoRefresh.tabId = null;
+  autoRefresh.loading = false;
+  autoRefresh.loadingTabId = null;
+  autoRefresh.failures = 0;
+  autoRefresh.lastError = "";
+  if (message && wasEnabled) status.value = message;
+}
+
+function scheduleNextAutoRefresh() {
+  clearAutoRefreshTimer();
+  if (!autoRefresh.enabled) return;
+  autoRefreshTimer = window.setTimeout(() => {
+    autoRefreshTimer = 0;
+    void autoRefreshTick();
+  }, Math.max(1, autoRefresh.intervalSeconds) * 1000);
+}
+
+async function autoRefreshTick() {
+  if (!autoRefresh.enabled) return;
+  if (document.hidden) {
+    scheduleNextAutoRefresh();
+    return;
+  }
+  await refreshQuerySilently();
+  if (autoRefresh.enabled) scheduleNextAutoRefresh();
+}
+
+function applySilentRefreshResult(tab: QueryTab, result: QueryResult) {
+  const current = tab.result;
+  if (
+    current &&
+    current.columns.length === result.columns.length &&
+    current.columns.every((name, index) => name === result.columns[index])
+  ) {
+    // Mutating in place keeps the grid's widths, hidden columns, sort and
+    // filters, because ResultGrid only resets them when the result object
+    // identity changes.
+    current.rows = result.rows;
+    current.rowsAffected = result.rowsAffected;
+    current.elapsedMs = result.elapsedMs;
+    current.truncated = result.truncated;
+    current.isQuery = result.isQuery;
+  } else {
+    tab.result = result;
+  }
+  tab.error = null;
+}
+
+async function refreshQuerySilently(): Promise<boolean> {
+  const tab = activeTab.value;
+  if (!tab || autoRefresh.loading) return false;
+  const reason = autoRefreshReasonFor(tab);
+  if (reason) {
+    if (autoRefresh.enabled) {
+      stopAutoRefresh(`自动刷新已停止：${reason}`);
+    } else {
+      status.value = reason;
+    }
+    return false;
+  }
+  const last = lastExecutions[tab.id];
+  if (!last || !tab.connectionId) return false;
+  const generation = autoRefreshGeneration + 1;
+  autoRefreshGeneration = generation;
+  autoRefresh.loading = true;
+  autoRefresh.loadingTabId = tab.id;
+  const modeLabel = autoRefresh.enabled ? "自动刷新" : "刷新";
+  try {
+    const result = await api.executeQuery(
+      tab.connectionId,
+      last.sql,
+      1000,
+      undefined,
+      undefined,
+      false,
+    );
+    if (generation !== autoRefreshGeneration) return false;
+    if (!tabs.value.some((item) => item.id === tab.id)) return false;
+    applySilentRefreshResult(tab, result);
+    autoRefresh.failures = 0;
+    autoRefresh.lastError = "";
+    autoRefresh.lastRefreshAt = Date.now();
+    if (activeTabId.value === tab.id) {
+      status.value = result.isQuery
+        ? `${modeLabel} · ${result.rows.length} 行 · ${result.elapsedMs} ms${
+            result.truncated ? " · 已截断" : ""
+          }`
+        : `${modeLabel}完成 · 影响 ${result.rowsAffected} 行 · ${result.elapsedMs} ms`;
+    }
+    return true;
+  } catch (reasonValue) {
+    if (generation !== autoRefreshGeneration) return false;
+    const message = String(reasonValue);
+    if (autoRefresh.enabled) {
+      autoRefresh.failures += 1;
+      autoRefresh.lastError = message;
+      if (autoRefresh.failures >= AUTO_REFRESH_MAX_FAILURES) {
+        tab.error = `自动刷新连续失败 ${AUTO_REFRESH_MAX_FAILURES} 次：${message}`;
+        reportConnectionError(message, tab.connectionId);
+        stopAutoRefresh();
+        status.value = `自动刷新已停止：连续失败 ${AUTO_REFRESH_MAX_FAILURES} 次`;
+      } else if (activeTabId.value === tab.id) {
+        status.value = `刷新失败（${autoRefresh.failures}/${AUTO_REFRESH_MAX_FAILURES}）：${message}`;
+      }
+    } else {
+      status.value = `刷新失败：${message}`;
+      reportConnectionError(message, tab.connectionId);
+    }
+    return false;
+  } finally {
+    if (generation === autoRefreshGeneration) {
+      autoRefresh.loading = false;
+      autoRefresh.loadingTabId = null;
+    }
+  }
+}
+
+function setAutoRefreshInterval(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    stopAutoRefresh("已关闭自动刷新");
+    return;
+  }
+  const tab = activeTab.value;
+  const reason = autoRefreshReasonFor(tab);
+  if (!tab || reason) {
+    status.value = reason || "没有活动的查询标签";
+    return;
+  }
+  autoRefresh.intervalSeconds = Math.round(seconds);
+  autoRefresh.tabId = tab.id;
+  autoRefresh.enabled = true;
+  autoRefresh.failures = 0;
+  autoRefresh.lastError = "";
+  scheduleNextAutoRefresh();
+  status.value = `自动刷新已开启 · 每 ${formatAutoRefreshInterval(
+    autoRefresh.intervalSeconds,
+  )}`;
+}
+
+async function refreshQueryNow() {
+  await refreshQuerySilently();
+  if (autoRefresh.enabled) scheduleNextAutoRefresh();
+}
+
+watch(activeTabId, (id) => {
+  if (autoRefresh.enabled && autoRefresh.tabId !== id) {
+    stopAutoRefresh("自动刷新已停止：已切换标签");
+  }
+});
+
+watch(
+  () => {
+    const tab = activeTab.value;
+    if (!tab) return "";
+    return [
+      tab.sql,
+      tab.running ? "1" : "0",
+      tab.error ?? "",
+      tab.inTransaction ? "1" : "0",
+      tab.activePinId ?? "",
+      tab.showExplain ? "1" : "0",
+      tab.explainLoading ? "1" : "0",
+      String(tab.resultSets.length),
+      tab.result?.columns.join("\u0001") ?? "",
+    ].join("\u0002");
+  },
+  () => {
+    if (!autoRefresh.enabled || !autoRefresh.tabId) return;
+    const tab = tabs.value.find((item) => item.id === autoRefresh.tabId);
+    if (!tab) {
+      stopAutoRefresh("自动刷新已停止：查询标签已关闭");
+      return;
+    }
+    if (tab.id !== activeTabId.value) return;
+    const reason = autoRefreshReasonFor(tab);
+    if (reason) stopAutoRefresh(`自动刷新已停止：${reason}`);
+  },
+);
+
+watch(selectedId, () => {
+  if (autoRefresh.enabled) stopAutoRefresh("自动刷新已停止：已切换连接");
+});
 const dialogOpen = ref(false);
 const aboutOpen = ref(false);
 const shortcutHelpOpen = ref(false);
@@ -1206,6 +1581,13 @@ const historyOpen = computed<boolean>({
     layout.rightOpen = value;
   },
 });
+const rightDockTab = ref<RightDockTab>(loadRightDockTab());
+watch(rightDockTab, (tab) => saveRightDockTab(tab));
+const historySearch = ref("");
+const historyOnlyCurrent = ref(false);
+const dockMongoObject = ref<DockObject | null>(null);
+const dockRedisObject = ref<DockObject | null>(null);
+const objectBrowserRef = ref<InstanceType<typeof ObjectBrowser> | null>(null);
 const historyLoading = ref(false);
 const historyLoaded = ref(false);
 const historyEntries = ref<HistoryEntry[]>([]);
@@ -1376,6 +1758,69 @@ function driverForConnection(connectionId: string | null): Driver {
 const activeTableScopeLabel = computed(() =>
   activeTableTab.value ? scopeLabelFor(activeTableTab.value) : "",
 );
+
+const dockObject = computed<DockObject | null>(() => {
+  const connectionId = selectedId.value;
+  if (!connectionId) return null;
+  if (isRedisConnection.value) {
+    return dockRedisObject.value?.connectionId === connectionId
+      ? dockRedisObject.value
+      : null;
+  }
+  if (isMongoConnection.value) {
+    return dockMongoObject.value?.connectionId === connectionId
+      ? dockMongoObject.value
+      : null;
+  }
+  if (viewMode.value !== "table") return null;
+  const tab = activeTableTab.value;
+  if (!tab || tab.connectionId !== connectionId) return null;
+  return {
+    connectionId,
+    kind: tab.table.kind,
+    name: tab.table.name,
+    scope: scopeLabelFor(tab),
+  };
+});
+
+function handleMongoObjectChange(
+  object: { database: string; name: string; kind: string } | null,
+) {
+  const connectionId = selectedId.value;
+  dockMongoObject.value =
+    object && connectionId
+      ? {
+          connectionId,
+          kind: object.kind,
+          name: object.name,
+          scope: object.database,
+        }
+      : null;
+}
+
+function handleRedisKeyChange(
+  payload: { database: string; key: string } | null,
+) {
+  const connectionId = selectedId.value;
+  dockRedisObject.value =
+    payload && connectionId
+      ? {
+          connectionId,
+          kind: "key",
+          name: payload.key,
+          scope: payload.database,
+        }
+      : null;
+}
+
+watch(selectedId, () => {
+  dockMongoObject.value = null;
+  dockRedisObject.value = null;
+});
+
+watch(redisWorkspaceOpen, (open) => {
+  if (!open) dockRedisObject.value = null;
+});
 
 function tableTabTitleOf(tab: TableTab): string {
   const scope = scopeLabelFor(tab);
@@ -1994,6 +2439,7 @@ async function openHistoryFromHome(entry: HistoryEntry): Promise<void> {
     void api.closeTransactionSession(tab.id);
     tab.inTransaction = false;
     tab.transactionBusy = false;
+    tab.transactionStartedAt = null;
   }
   tab.sql = entry.sql;
   tab.error = null;
@@ -2270,6 +2716,9 @@ interface StoredQueryTab {
   database: string | null;
   schema: string | null;
   sql: string;
+  filePath?: string | null;
+  savedSql?: string | null;
+  fileMtime?: number | null;
 }
 
 function restoreQueryTabs(list: ConnectionConfig[]) {
@@ -2310,6 +2759,14 @@ function restoreQueryTabs(list: ConnectionConfig[]) {
       tab.id = stored.id || tab.id;
       tab.title = stored.title || tab.title;
       tab.sql = stored.sql;
+      tab.filePath =
+        typeof stored.filePath === "string" && stored.filePath
+          ? stored.filePath
+          : null;
+      tab.savedSql =
+        typeof stored.savedSql === "string" ? stored.savedSql : null;
+      tab.fileMtime =
+        typeof stored.fileMtime === "number" ? stored.fileMtime : null;
       restored.push(tab);
     }
     if (!restored.length) return;
@@ -2356,6 +2813,9 @@ const queryTabsSnapshot = computed(() => {
         database: tab.database,
         schema: tab.schema,
         sql: tab.sql,
+        filePath: tab.filePath,
+        savedSql: tab.savedSql,
+        fileMtime: tab.fileMtime,
       })),
     activeTabId: activeTabId.value,
   });
@@ -2671,6 +3131,7 @@ async function refreshConnections(selectId?: string) {
   for (const tab of tabs.value) {
     if (tab.connectionId && !ids.has(tab.connectionId)) {
       tab.result = null;
+      tab.resultSql = null;
       tab.error = null;
     }
   }
@@ -3107,7 +3568,23 @@ async function openSqlFile() {
       filters: [{ name: "SQL 文件", extensions: ["sql"] }],
     });
     if (!selectedPath || Array.isArray(selectedPath)) return;
-    const contents = await api.readTextFile(selectedPath);
+    await openSqlFilePath(selectedPath);
+  } catch (reason) {
+    status.value = String(reason);
+  }
+}
+
+async function openSqlFilePath(path: string) {
+  const existing = tabs.value.find((tab) => tab.filePath === path);
+  if (existing) {
+    await showQueryTab(existing.id);
+    if (activeTabId.value === existing.id) {
+      status.value = `已切换到：${existing.title}`;
+    }
+    return;
+  }
+  try {
+    const file = await api.readSqlFile(path);
     const source = activeTab.value;
     const connectionId = source?.connectionId ?? selectedId.value;
     const database =
@@ -3116,10 +3593,11 @@ async function openSqlFile() {
       source?.schema ??
       (connectionId ? schemaByConnection[connectionId] ?? null : null);
     const tab = createQueryTab(connectionId, database, schema);
-    tab.title = fileNameFromPath(selectedPath);
-    tab.sql = contents;
-    tab.filePath = selectedPath;
-    tab.savedSql = contents;
+    tab.title = fileNameFromPath(path);
+    tab.sql = file.contents;
+    tab.filePath = path;
+    tab.savedSql = file.contents;
+    tab.fileMtime = file.modifiedMs;
     tabs.value.push(tab);
     tabOrder.value.push(tab.id);
     activeTabId.value = tab.id;
@@ -3128,6 +3606,37 @@ async function openSqlFile() {
     status.value = `已打开：${tab.title}`;
   } catch (reason) {
     status.value = String(reason);
+  }
+}
+
+const sqlFilesOpen = ref(false);
+
+function openSqlFilesPanel() {
+  if (isRedisConnection.value) {
+    status.value = "Redis 连接请使用命令控制台";
+    return;
+  }
+  sqlFilesOpen.value = true;
+}
+
+async function openSavedSql(payload: { title: string; sql: string }) {
+  const source = activeTab.value;
+  const connectionId = source?.connectionId ?? selectedId.value;
+  const database =
+    source?.database ?? connectionDatabase(connectionId);
+  const schema =
+    source?.schema ??
+    (connectionId ? schemaByConnection[connectionId] ?? null : null);
+  const tab = createQueryTab(connectionId, database, schema);
+  tab.title = payload.title || "SQL 库";
+  tab.sql = payload.sql;
+  tabs.value.push(tab);
+  tabOrder.value.push(tab.id);
+  activeTabId.value = tab.id;
+  activeWorkspaceTabId.value = tab.id;
+  await showQueryTab(tab.id);
+  if (activeTabId.value === tab.id) {
+    status.value = `已从 SQL 库打开：${tab.title}`;
   }
 }
 
@@ -3177,6 +3686,11 @@ async function saveQueryTab(
     await api.writeTextFile(path, contents);
     tab.filePath = path;
     tab.savedSql = contents;
+    try {
+      tab.fileMtime = (await api.statSqlFile(path)).modifiedMs;
+    } catch {
+      tab.fileMtime = null;
+    }
     tab.title = fileNameFromPath(path);
     status.value = formatNote
       ? `已保存：${tab.title}（${formatNote}）`
@@ -3202,6 +3716,79 @@ function saveActiveSqlAs() {
     return;
   }
   void saveQueryTab(activeTab.value, true);
+}
+
+let externalFileCheckRunning = false;
+
+/// Compares file-backed query tabs against disk when the window regains
+/// focus. Clean tabs offer a reload; tabs with local edits are only reported
+/// in the status bar so external content is never overwritten silently.
+async function checkExternalFileChanges() {
+  if (externalFileCheckRunning || !tabsRestored || document.hidden) return;
+  if (hasOpenModal.value || confirmRequest.value) return;
+  const targets = tabs.value.filter((tab) => tab.filePath);
+  if (!targets.length) return;
+  externalFileCheckRunning = true;
+  try {
+    for (const tab of targets) {
+      const path = tab.filePath;
+      if (!path) continue;
+      let stat: Awaited<ReturnType<typeof api.statSqlFile>>;
+      try {
+        stat = await api.statSqlFile(path);
+      } catch {
+        continue;
+      }
+      if (!stat.exists) {
+        if (tab.fileMtime !== -1) {
+          tab.fileMtime = -1;
+          status.value = `文件已不存在：${path}`;
+        }
+        continue;
+      }
+      if (stat.modifiedMs == null || tab.fileMtime === stat.modifiedMs) {
+        continue;
+      }
+      if (tab.fileMtime == null) {
+        tab.fileMtime = stat.modifiedMs;
+        continue;
+      }
+      const name = fileNameFromPath(path);
+      if (tab.sql !== tab.savedSql) {
+        tab.fileMtime = stat.modifiedMs;
+        status.value = `文件已在外部修改：${name}（当前标签有未保存修改）`;
+        continue;
+      }
+      tab.fileMtime = stat.modifiedMs;
+      askConfirm({
+        title: "文件已在外部修改",
+        message: `「${name}」在 mydb 之外被修改。`,
+        detail: path,
+        confirmText: "重新加载",
+        cancelText: "保留当前内容",
+        danger: false,
+        action: async () => {
+          try {
+            const file = await api.readSqlFile(path);
+            tab.sql = file.contents;
+            tab.savedSql = file.contents;
+            tab.fileMtime = file.modifiedMs;
+            tab.title = name;
+            status.value = `已重新加载：${name}`;
+          } catch (reason) {
+            status.value = String(reason);
+          }
+        },
+      });
+      break;
+    }
+  } finally {
+    externalFileCheckRunning = false;
+  }
+}
+
+function onWindowFocus() {
+  void checkExternalFileChanges();
 }
 
 async function activateTabSource(tab: TabSource): Promise<boolean> {
@@ -3330,6 +3917,7 @@ function resetConnectionTransactions(connectionId: string) {
       void api.closeTransactionSession(tab.id);
       tab.inTransaction = false;
       tab.transactionBusy = false;
+      tab.transactionStartedAt = null;
     }
   }
 }
@@ -3424,6 +4012,8 @@ function closeQueryTabNow(id: string) {
   const index = tabs.value.findIndex((tab) => tab.id === id);
   if (index < 0) return;
   delete sqlParameterSnapshots[id];
+  delete lastExecutions[id];
+  if (autoRefresh.enabled && autoRefresh.tabId === id) stopAutoRefresh();
   if (sqlParameterDialog.value?.tabId === id) {
     sqlParameterDialog.value = null;
   }
@@ -3445,6 +4035,7 @@ function closeQueryTabNow(id: string) {
     sql: closing.sql,
     filePath: closing.filePath,
     savedSql: closing.savedSql,
+    fileMtime: closing.fileMtime,
     hadTransaction: closing.inTransaction || closing.transactionBusy,
   });
 
@@ -3657,6 +4248,7 @@ function handleDelete(connection: ConnectionConfig) {
           if (tab.connectionId === connection.id) {
             tab.connectionId = null;
             tab.result = null;
+            tab.resultSql = null;
             tab.error = null;
           }
         }
@@ -4495,11 +5087,21 @@ async function restoreBackupFile(path: string, connectionId: string) {
     return;
   }
   backupSettingsOpen.value = false;
-  if (selectedId.value !== connectionId) {
-    await selectConnection(connectionId);
-  }
-  sqlScriptInitialPath.value = path;
-  sqlScriptOpen.value = true;
+  restoreInitialPath.value = path;
+  restoreInitialConnectionId.value = connectionId;
+  restoreOpen.value = true;
+}
+
+function openRestoreDialog() {
+  restoreInitialPath.value = null;
+  restoreInitialConnectionId.value = null;
+  restoreOpen.value = true;
+}
+
+async function handleRestoreCompleted() {
+  await refreshTables();
+  await loadHistory();
+  status.value = "恢复完成，已刷新对象";
 }
 
 const serverActivityReason = computed(() => {
@@ -4513,6 +5115,57 @@ const serverActivityReason = computed(() => {
 function openServerActivity() {
   if (serverActivityReason.value) return;
   serverActivityOpen.value = true;
+}
+
+const databaseSearchReason = computed(() => {
+  if (!selected.value) return "请先选择连接";
+  if (
+    selected.value.driver !== "sqlite" &&
+    selected.value.driver !== "mysql" &&
+    selected.value.driver !== "postgres"
+  ) {
+    return "仅 SQLite / MySQL / PostgreSQL 支持库内搜索";
+  }
+  if (connectionStatus.value !== "connected") return "连接尚未就绪";
+  if (selected.value.driver === "mysql" && !activeDatabase.value) {
+    return "MySQL 连接尚未选择数据库";
+  }
+  if (selected.value.driver === "postgres" && !activeSchema.value) {
+    return "PostgreSQL 连接尚未选择模式";
+  }
+  return "";
+});
+
+function openDatabaseSearch() {
+  if (databaseSearchReason.value) {
+    status.value = databaseSearchReason.value;
+    return;
+  }
+  databaseSearchOpen.value = true;
+}
+
+async function handleDatabaseSearchOpenTable(payload: {
+  table: string;
+  filter: string;
+  label: string;
+}) {
+  databaseSearchOpen.value = false;
+  await openLinkedTable(payload);
+}
+
+async function handleDatabaseSearchOpenStructure(payload: {
+  table: string;
+  column: string;
+}) {
+  databaseSearchOpen.value = false;
+  const table = tables.value.find(
+    (item) => item.name === payload.table && isViewableTable(item),
+  );
+  if (!table) {
+    status.value = `目标表不存在或不在当前库 / 模式：${payload.table}`;
+    return;
+  }
+  await openTableTabAt(table, "structure", null, false, payload.column);
 }
 
 function openGlobalSearch() {
@@ -4800,6 +5453,18 @@ async function loadHistory(force = false) {
   }
 }
 
+watch([rightDockTab, historyOpen], ([tab, open]) => {
+  if (
+    open &&
+    tab === "history" &&
+    !historyLoaded.value &&
+    !isRedisConnection.value &&
+    !isMongoConnection.value
+  ) {
+    void loadHistory();
+  }
+});
+
 watch(viewMode, (mode) => {
   if (mode === "home") {
     void loadHistory(true);
@@ -4810,22 +5475,54 @@ watch(viewMode, (mode) => {
   }
 });
 
-async function toggleHistory() {
-  if (isRedisConnection.value) {
-    status.value = "Redis 连接暂不支持 SQL 历史";
-    return;
-  }
-  if (isMongoConnection.value) {
-    status.value = "MongoDB 连接暂不支持 SQL 历史";
-    return;
-  }
-  if (historyOpen.value) {
+async function openRightDockTab(tab: RightDockTab) {
+  if (layout.rightOpen && rightDockTab.value === tab) {
     historyOpen.value = false;
     return;
   }
-
   historyOpen.value = true;
-  await loadHistory(true);
+  rightDockTab.value = tab;
+  if (
+    tab === "history" &&
+    !isRedisConnection.value &&
+    !isMongoConnection.value
+  ) {
+    await loadHistory(true);
+  }
+}
+
+async function toggleHistory() {
+  await openRightDockTab("history");
+}
+
+function closeRightDock() {
+  historyOpen.value = false;
+}
+
+function handleDockOpenStructure(object: DockObject) {
+  if (isRedisConnection.value || isMongoConnection.value) return;
+  const tab = activeTableTab.value;
+  if (
+    tab &&
+    tab.connectionId === object.connectionId &&
+    tab.table.name === object.name &&
+    tab.table.kind === object.kind
+  ) {
+    setTableMode("structure");
+    return;
+  }
+  const table = tables.value.find(
+    (item) => item.name === object.name && item.kind === object.kind,
+  );
+  if (!table) {
+    status.value = `对象不存在或不在当前库 / 模式：${object.name}`;
+    return;
+  }
+  void openTableTabAt(table, "structure");
+}
+
+function handleDockLocate() {
+  objectBrowserRef.value?.locateActiveObject();
 }
 
 function useHistory(entry: HistoryEntry) {
@@ -4843,6 +5540,7 @@ function useHistory(entry: HistoryEntry) {
       void api.closeTransactionSession(tab.id);
       tab.inTransaction = false;
       tab.transactionBusy = false;
+      tab.transactionStartedAt = null;
     }
     tab.connectionId = entry.connectionId;
     tab.database = connectionDatabase(entry.connectionId);
@@ -4870,6 +5568,53 @@ function handleClearHistory() {
         historyEntries.value = [];
         historyLoaded.value = true;
         status.value = "已清空执行历史";
+      } catch (reason) {
+        status.value = String(reason);
+      }
+    },
+  });
+}
+
+async function handleDeleteHistory(entry: HistoryEntry) {
+  try {
+    await api.deleteHistoryEntry(entry.id);
+    historyEntries.value = historyEntries.value.filter(
+      (item) => item.id !== entry.id,
+    );
+    status.value = "已删除 1 条历史";
+  } catch (reason) {
+    status.value = String(reason);
+  }
+}
+
+function handleClearHistoryForConnection() {
+  const connectionId = selectedId.value;
+  if (!connectionId) {
+    status.value = "请先选择连接";
+    return;
+  }
+  const connection = connections.value.find(
+    (item) => item.id === connectionId,
+  );
+  const count = historyEntries.value.filter(
+    (entry) => entry.connectionId === connectionId,
+  ).length;
+  if (!count) {
+    status.value = "当前连接没有执行历史";
+    return;
+  }
+  askConfirm({
+    title: "清空当前连接历史",
+    message: `确定清空「${connection?.name ?? "当前连接"}」的 ${count} 条执行历史？`,
+    detail: "其他连接的执行历史会保留，此操作不可撤销。",
+    confirmText: "清空",
+    action: async () => {
+      try {
+        await api.clearHistoryForConnection(connectionId);
+        historyEntries.value = historyEntries.value.filter(
+          (item) => item.connectionId !== connectionId,
+        );
+        status.value = `已清空当前连接的 ${count} 条执行历史`;
       } catch (reason) {
         status.value = String(reason);
       }
@@ -5190,6 +5935,7 @@ async function executeSqlOnTab(
   const tabId = tab.id;
   const connectionId = tab.connectionId;
   if (!connectionId) return;
+  if (autoRefresh.enabled && autoRefresh.tabId === tabId) stopAutoRefresh();
   tab.parameterCount = parameterCount;
   const parameterSuffix = parameterCount
     ? ` · 已应用 ${parameterCount} 个参数`
@@ -5210,8 +5956,10 @@ async function executeSqlOnTab(
   }
 
   if (statements.length <= 1) {
+    delete lastExecutions[tabId];
     const operationId = newOperationId();
     tab.running = true;
+    tab.runStartedAt = Date.now();
     tab.operationId = operationId;
     tab.stopping = false;
     tab.stopNote = null;
@@ -5245,6 +5993,13 @@ async function executeSqlOnTab(
           );
       if (!tabs.value.some((item) => item.id === tabId)) return;
       tab.result = queryResult;
+      tab.resultSql = sqlText;
+      lastExecutions[tabId] = {
+        sql: sqlText,
+        tabSql: tab.sql,
+        parameterCount,
+        usingSelection,
+      };
       if (activeTabId.value === tabId || splitTabId.value === tabId) {
         status.value = queryResult.isQuery
           ? `${queryResult.rows.length} 行 · ${queryResult.elapsedMs} ms${
@@ -5256,7 +6011,9 @@ async function executeSqlOnTab(
       }
     } catch (reason) {
       if (!tabs.value.some((item) => item.id === tabId)) return;
+      delete lastExecutions[tabId];
       tab.result = null;
+      tab.resultSql = null;
       tab.error = String(reason);
       reportConnectionError(tab.error, connectionId);
       if (activeTabId.value === tabId || splitTabId.value === tabId) {
@@ -5268,6 +6025,7 @@ async function executeSqlOnTab(
       }
     } finally {
       tab.running = false;
+      tab.runStartedAt = null;
       tab.stopping = false;
       tab.operationId = null;
       tab.stopNote = null;
@@ -5278,12 +6036,15 @@ async function executeSqlOnTab(
   // Several statements: run them one by one and keep every result so the
   // result panel can switch between them. A failure keeps the results that
   // already completed instead of replacing the whole panel with an error.
+  delete lastExecutions[tabId];
   tab.running = true;
+  tab.runStartedAt = Date.now();
   tab.stopping = false;
   tab.stopNote = null;
   tab.error = null;
   tab.batchError = null;
   tab.result = null;
+  tab.resultSql = null;
   tab.resultSets = [];
   tab.resultSetIndex = 0;
   tab.explainResult = null;
@@ -5306,6 +6067,7 @@ async function executeSqlOnTab(
       try {
         await api.beginTransaction(connectionId, tabId);
         tab.inTransaction = true;
+        tab.transactionStartedAt = Date.now();
         tab.transactionBusy = true;
       } catch (reason) {
         tab.error = `事务开始失败：${reason}`;
@@ -5367,6 +6129,7 @@ async function executeSqlOnTab(
           if (completed === 0 && !continueOnError) {
             tab.resultSets = [];
             tab.result = null;
+            tab.resultSql = null;
             tab.error = `第 ${index + 1} 条语句失败：${message}`;
             reportConnectionError(tab.error, connectionId);
           } else {
@@ -5394,21 +6157,26 @@ async function executeSqlOnTab(
           // Preserve the original execution failure; rollback best-effort.
         }
         tab.inTransaction = false;
+        tab.transactionStartedAt = null;
         rolledBack = true;
         tab.resultSets = [];
         tab.result = null;
+        tab.resultSql = null;
       } else if (completed > 0) {
         try {
           await api.commitTransaction(connectionId, tabId);
           tab.inTransaction = false;
+          tab.transactionStartedAt = null;
           committed = true;
         } catch (reason) {
           tab.inTransaction = false;
+          tab.transactionStartedAt = null;
           tab.error = `事务提交失败：${reason}`;
           rolledBack = true;
         }
       } else {
         tab.inTransaction = false;
+        tab.transactionStartedAt = null;
       }
     }
     if (failed > 0) {
@@ -5439,8 +6207,10 @@ async function executeSqlOnTab(
         // Best-effort cleanup after cancellation or an unexpected error.
       }
       tab.inTransaction = false;
+      tab.transactionStartedAt = null;
     }
     tab.running = false;
+    tab.runStartedAt = null;
     tab.stopping = false;
     tab.transactionBusy = false;
     tab.operationId = null;
@@ -5488,8 +6258,10 @@ async function stopActiveQuery() {
   if (tab) await stopQueryOnTab(tab);
 }
 
-async function stopQueryOnTab(tab: QueryTab) {
-  if (!tab.running || !tab.operationId || tab.stopping) return;
+/// Returns null when the cancel request was accepted (or nothing could be
+/// stopped), otherwise the raw backend error.
+async function stopQueryOnTab(tab: QueryTab): Promise<string | null> {
+  if (!tab.running || !tab.operationId || tab.stopping) return null;
   const operationId = tab.operationId;
   tab.stopping = true;
   tab.stopNote = null;
@@ -5507,6 +6279,7 @@ async function stopQueryOnTab(tab: QueryTab) {
         status.value = result.message;
       }
     }
+    return null;
   } catch (reason) {
     if (
       activeTabId.value === tab.id ||
@@ -5514,8 +6287,386 @@ async function stopQueryOnTab(tab: QueryTab) {
     ) {
       status.value = `停止失败: ${reason}`;
     }
+    return String(reason);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Unsaved work center (J-03): aggregates session-only work that would be lost
+// on close and powers the status-bar badge, the dialog, and the close guard.
+// ---------------------------------------------------------------------------
+
+const MAX_UNSAVED_WORK_ITEMS = 200;
+const unsavedWorkOpen = ref(false);
+const unsavedWorkBusyKey = ref<string | null>(null);
+const unsavedWorkErrors = reactive<Record<string, string>>({});
+const closingConfirmed = ref(false);
+const closeGuardPromptOpen = ref(false);
+
+type UnsavedWorkKind = "transaction" | "table" | "sql-file" | "running";
+
+function unsavedItemKey(kind: UnsavedWorkKind, tabId: string): string {
+  return `${kind}:${tabId}`;
+}
+
+function setUnsavedWorkError(
+  kind: UnsavedWorkKind,
+  tabId: string,
+  message: string | null,
+) {
+  const key = unsavedItemKey(kind, tabId);
+  if (message) {
+    unsavedWorkErrors[key] = message;
+  } else {
+    delete unsavedWorkErrors[key];
+  }
+}
+
+function connectionNameFor(connectionId: string | null): string {
+  return connectionFor(connectionId)?.name ?? "未选择连接";
+}
+
+/// Table row edits are submitted through a single transaction on the table's
+/// connection, so they cannot start while another tab on that connection holds
+/// a manual transaction or is running a query.
+function tableSubmitBlockedReason(tab: TableTab): string {
+  const connectionId = tab.connectionId;
+  if (!connectionId) return "表未关联连接";
+  if (
+    tabs.value.some(
+      (item) => item.connectionId === connectionId && item.transactionBusy,
+    )
+  ) {
+    return "同一连接有事务操作进行中";
+  }
+  const transactionTab = tabs.value.find(
+    (item) => item.connectionId === connectionId && item.inTransaction,
+  );
+  if (transactionTab) {
+    return `「${transactionTab.title}」有未提交事务，请先提交或回滚`;
+  }
+  const runningTab = tabs.value.find(
+    (item) => item.connectionId === connectionId && item.running,
+  );
+  if (runningTab) {
+    return `「${runningTab.title}」正在执行查询，请稍后再提交`;
+  }
+  return "";
+}
+
+const unsavedWork = computed(() => {
+  const transactions: UnsavedTransactionItem[] = [];
+  const tableData: UnsavedTableDataItem[] = [];
+  const sqlFiles: UnsavedSqlFileItem[] = [];
+  const running: UnsavedRunningQueryItem[] = [];
+  for (const tab of tabs.value) {
+    const connectionName = connectionNameFor(tab.connectionId);
+    const scope = scopeLabelFor(tab);
+    if (tab.inTransaction) {
+      transactions.push({
+        kind: "transaction",
+        tabId: tab.id,
+        title: tab.title,
+        connectionName,
+        scope,
+        startedAt: tab.transactionStartedAt,
+        busy: tab.transactionBusy,
+      });
+    }
+    if (isQueryTabDirty(tab)) {
+      sqlFiles.push({
+        kind: "sql-file",
+        tabId: tab.id,
+        title: tab.title,
+        filePath: tab.filePath ?? "",
+        connectionName,
+      });
+    }
+    if (tab.running) {
+      running.push({
+        kind: "running",
+        tabId: tab.id,
+        title: tab.title,
+        connectionName,
+        scope,
+        startedAt: tab.runStartedAt,
+        stopping: tab.stopping,
+        cancellable: Boolean(tab.operationId) && !tab.explainLoading,
+      });
+    }
+  }
+  for (const tab of tableTabs.value) {
+    const count = tablePendingCounts.get(tab.id) ?? 0;
+    if (!count) continue;
+    tableData.push({
+      kind: "table",
+      tabId: tab.id,
+      title: tableTabTitleOf(tab),
+      table: tab.table.name,
+      connectionName: connectionNameFor(tab.connectionId),
+      scope: scopeLabelFor(tab),
+      count,
+      submitBlockedReason: tableSubmitBlockedReason(tab),
+    });
+  }
+  const counts: UnsavedWorkCounts = {
+    transactions: transactions.length,
+    tableData: tableData.length,
+    sqlFiles: sqlFiles.length,
+    running: running.length,
+  };
+  const total =
+    counts.transactions + counts.tableData + counts.sqlFiles + counts.running;
+  const cap = <T,>(items: T[]): T[] => items.slice(0, MAX_UNSAVED_WORK_ITEMS);
+  return {
+    counts,
+    total,
+    truncated:
+      transactions.length > MAX_UNSAVED_WORK_ITEMS ||
+      tableData.length > MAX_UNSAVED_WORK_ITEMS ||
+      sqlFiles.length > MAX_UNSAVED_WORK_ITEMS ||
+      running.length > MAX_UNSAVED_WORK_ITEMS,
+    transactions: cap(transactions),
+    tableData: cap(tableData),
+    sqlFiles: cap(sqlFiles),
+    running: cap(running),
+  };
+});
+
+const unsavedWorkCount = computed(() => unsavedWork.value.total);
+
+function openUnsavedWork() {
+  if (unsavedWorkOpen.value) return;
+  refreshUnsavedWork();
+  unsavedWorkOpen.value = true;
+}
+
+function refreshUnsavedWork() {
+  refreshTablePendingCounts();
+  unsavedWorkErrorsClearStale();
+}
+
+function unsavedWorkErrorsClearStale() {
+  const alive = new Set<string>();
+  for (const item of unsavedWork.value.transactions)
+    alive.add(unsavedItemKey("transaction", item.tabId));
+  for (const item of unsavedWork.value.tableData)
+    alive.add(unsavedItemKey("table", item.tabId));
+  for (const item of unsavedWork.value.sqlFiles)
+    alive.add(unsavedItemKey("sql-file", item.tabId));
+  for (const item of unsavedWork.value.running)
+    alive.add(unsavedItemKey("running", item.tabId));
+  for (const key of Object.keys(unsavedWorkErrors)) {
+    if (!alive.has(key)) delete unsavedWorkErrors[key];
+  }
+}
+
+async function focusUnsavedWorkItem(kind: UnsavedWorkKind, tabId: string) {
+  if (kind === "table") {
+    const tab = tableTabs.value.find((item) => item.id === tabId);
+    if (!tab) {
+      setUnsavedWorkError("table", tabId, "该表标签已关闭");
+      return;
+    }
+    unsavedWorkOpen.value = false;
+    // Pending row edits only exist while the data view is mounted; make sure
+    // the jump lands on the data grid, not the structure view.
+    if (tab.mode !== "data") tab.mode = "data";
+    await selectTableTab(tab);
+    return;
+  }
+  const tab = tabs.value.find((item) => item.id === tabId);
+  if (!tab) {
+    setUnsavedWorkError(kind, tabId, "该查询标签已关闭");
+    return;
+  }
+  unsavedWorkOpen.value = false;
+  await showQueryTab(tabId);
+  await nextTick();
+  queryWorkspaceRef.value?.focusEditor();
+}
+
+function requestCommitUnsavedTransaction(tabId: string) {
+  const tab = tabs.value.find((item) => item.id === tabId);
+  if (!tab || !tab.inTransaction || tab.transactionBusy) return;
+  askConfirm({
+    title: "提交事务？",
+    message: `提交「${tab.title}」中的事务。`,
+    detail: `连接：${connectionNameFor(tab.connectionId)}\n范围：${scopeLabelFor(tab) || "默认"}\n提交后修改会写入数据库，且无法回滚。`,
+    confirmText: "提交",
+    action: async () => {
+      const key = unsavedItemKey("transaction", tabId);
+      unsavedWorkBusyKey.value = key;
+      setUnsavedWorkError("transaction", tabId, null);
+      try {
+        const error = await commitTransaction(tab);
+        if (error) setUnsavedWorkError("transaction", tabId, error);
+      } finally {
+        if (unsavedWorkBusyKey.value === key) unsavedWorkBusyKey.value = null;
+      }
+    },
+  });
+}
+
+function requestRollbackUnsavedTransaction(tabId: string) {
+  const tab = tabs.value.find((item) => item.id === tabId);
+  if (!tab || !tab.inTransaction || tab.transactionBusy) return;
+  askConfirm({
+    title: "回滚事务？",
+    message: `回滚「${tab.title}」中的事务。`,
+    detail: `连接：${connectionNameFor(tab.connectionId)}\n范围：${scopeLabelFor(tab) || "默认"}\n事务内的修改会全部丢弃，无法恢复。`,
+    confirmText: "回滚",
+    danger: true,
+    action: async () => {
+      const key = unsavedItemKey("transaction", tabId);
+      unsavedWorkBusyKey.value = key;
+      setUnsavedWorkError("transaction", tabId, null);
+      try {
+        const error = await rollbackTransaction(tab);
+        if (error) setUnsavedWorkError("transaction", tabId, error);
+      } finally {
+        if (unsavedWorkBusyKey.value === key) unsavedWorkBusyKey.value = null;
+      }
+    },
+  });
+}
+
+async function submitUnsavedTableData(tabId: string) {
+  const tab = tableTabs.value.find((item) => item.id === tabId);
+  const handle = tableDataRefs.get(tabId);
+  if (!tab || !handle) return;
+  const blocked = tableSubmitBlockedReason(tab);
+  if (blocked) {
+    setUnsavedWorkError("table", tabId, blocked);
+    return;
+  }
+  const key = unsavedItemKey("table", tabId);
+  unsavedWorkBusyKey.value = key;
+  setUnsavedWorkError("table", tabId, null);
+  try {
+    const ok = await handle.submitPendingChanges();
+    if (!ok) {
+      setUnsavedWorkError(
+        "table",
+        tabId,
+        handle.submitError || "提交失败，修改已保留",
+      );
+    }
+  } catch (reason) {
+    setUnsavedWorkError("table", tabId, String(reason));
+  } finally {
+    if (unsavedWorkBusyKey.value === key) unsavedWorkBusyKey.value = null;
+    refreshTablePendingCounts();
+  }
+}
+
+function requestDiscardUnsavedTableData(tabId: string) {
+  const tab = tableTabs.value.find((item) => item.id === tabId);
+  const handle = tableDataRefs.get(tabId);
+  if (!tab || !handle) return;
+  const count = tablePendingCounts.get(tabId) ?? handle.pendingCount;
+  askConfirm({
+    title: "放弃行变更？",
+    message: `放弃表「${tab.table.name}」的 ${count} 项行变更。`,
+    detail: "放弃后本次修改不可恢复。",
+    confirmText: "放弃",
+    danger: true,
+    action: () => {
+      setUnsavedWorkError("table", tabId, null);
+      handle.discardPendingChanges();
+      refreshTablePendingCounts();
+    },
+  });
+}
+
+async function saveUnsavedSqlFile(tabId: string) {
+  const tab = tabs.value.find((item) => item.id === tabId);
+  if (!tab || !tab.filePath) return;
+  const key = unsavedItemKey("sql-file", tabId);
+  unsavedWorkBusyKey.value = key;
+  setUnsavedWorkError("sql-file", tabId, null);
+  try {
+    const ok = await saveQueryTab(tab);
+    if (!ok) {
+      setUnsavedWorkError("sql-file", tabId, status.value || "保存失败");
+    }
+  } catch (reason) {
+    setUnsavedWorkError("sql-file", tabId, String(reason));
+  } finally {
+    if (unsavedWorkBusyKey.value === key) unsavedWorkBusyKey.value = null;
+  }
+}
+
+async function stopUnsavedRunningQuery(tabId: string) {
+  const tab = tabs.value.find((item) => item.id === tabId);
+  if (!tab || !tab.running) return;
+  if (!tab.operationId || tab.stopping) return;
+  const key = unsavedItemKey("running", tabId);
+  unsavedWorkBusyKey.value = key;
+  setUnsavedWorkError("running", tabId, null);
+  try {
+    const error = await stopQueryOnTab(tab);
+    if (error) {
+      setUnsavedWorkError("running", tabId, error);
+    } else if (tab.stopNote) {
+      // Backend reported the query already finished or no operation to cancel.
+      setUnsavedWorkError("running", tabId, tab.stopNote);
+    }
+  } finally {
+    if (unsavedWorkBusyKey.value === key) unsavedWorkBusyKey.value = null;
+  }
+}
+
+function unsavedWorkCountsLine(): string {
+  const { counts } = unsavedWork.value;
+  const parts: string[] = [];
+  if (counts.transactions) parts.push(`${counts.transactions} 个未提交事务`);
+  if (counts.tableData) parts.push(`${counts.tableData} 张表有待提交行变更`);
+  if (counts.sqlFiles) parts.push(`${counts.sqlFiles} 个 SQL 文件未保存`);
+  if (counts.running) parts.push(`${counts.running} 个查询运行中`);
+  return parts.join(" · ");
+}
+
+function unsavedWorkCloseDetail(): string {
+  const { counts } = unsavedWork.value;
+  const lines: string[] = [];
+  if (counts.transactions) lines.push("· 未提交事务会被回滚");
+  if (counts.tableData) lines.push("· 待提交的表行变更会丢失");
+  if (counts.sqlFiles) lines.push("· 未保存的 SQL 文件修改会丢失");
+  if (counts.running) lines.push("· 运行中的查询会被取消");
+  return lines.join("\n");
+}
+
+function requestWindowClose(mode: "window" | "quit") {
+  if (closeGuardPromptOpen.value) return;
+  refreshTablePendingCounts();
+  const total = unsavedWork.value.total;
+  const finish = () => {
+    closingConfirmed.value = true;
+    if (mode === "quit") {
+      void api.quitApp();
+    } else {
+      void getCurrentWindow().close();
+    }
+  };
+  if (!total) {
+    finish();
+    return;
+  }
+  closeGuardPromptOpen.value = true;
+  askConfirm({
+    title: mode === "quit" ? "退出 mydb？" : "关闭窗口？",
+    message: `当前有 ${total} 项未提交的工作：${unsavedWorkCountsLine()}。`,
+    detail: unsavedWorkCloseDetail(),
+    confirmText: mode === "quit" ? "退出" : "关闭",
+    danger: true,
+    action: finish,
+  });
+}
+
+watch(confirmRequest, (request) => {
+  if (!request) closeGuardPromptOpen.value = false;
+});
 
 function setExplainView(value: boolean) {
   if (activeTab.value) activeTab.value.showExplain = value;
@@ -5574,6 +6725,7 @@ async function runExplainOnTab(
   const tabId = tab.id;
   tab.explainLoading = true;
   tab.running = true;
+  tab.runStartedAt = Date.now();
   tab.explainError = null;
   tab.showExplain = true;
   status.value = "正在生成执行计划…";
@@ -5590,6 +6742,7 @@ async function runExplainOnTab(
     if (tabs.value.some((item) => item.id === tabId)) {
       tab.explainLoading = false;
       tab.running = false;
+      tab.runStartedAt = null;
     }
   }
 }
@@ -5613,6 +6766,7 @@ async function beginTransaction(target?: QueryTab) {
   try {
     await api.beginTransaction(tab.connectionId, tab.id);
     tab.inTransaction = true;
+    tab.transactionStartedAt = Date.now();
     status.value = "事务已开始 · 未提交";
   } catch (reason) {
     status.value = String(reason);
@@ -5621,36 +6775,46 @@ async function beginTransaction(target?: QueryTab) {
   }
 }
 
-async function commitTransaction(target?: QueryTab) {
+/// Commit the tab's manual transaction. Returns null on success, otherwise the
+/// raw database error (the transaction stays open so it can be retried).
+async function commitTransaction(target?: QueryTab): Promise<string | null> {
   const tab = target ?? activeTab.value;
   if (!tab || !tab.inTransaction || tab.transactionBusy || !tab.connectionId) {
-    return;
+    return null;
   }
   tab.transactionBusy = true;
   try {
     await api.commitTransaction(tab.connectionId, tab.id);
+    tab.inTransaction = false;
+    tab.transactionStartedAt = null;
     status.value = "事务已提交";
+    return null;
   } catch (reason) {
     status.value = String(reason);
+    return String(reason);
   } finally {
-    tab.inTransaction = false;
     tab.transactionBusy = false;
   }
 }
 
-async function rollbackTransaction(target?: QueryTab) {
+/// Roll back the tab's manual transaction. Returns null on success, otherwise
+/// the raw database error (the transaction stays open so it can be retried).
+async function rollbackTransaction(target?: QueryTab): Promise<string | null> {
   const tab = target ?? activeTab.value;
   if (!tab || !tab.inTransaction || tab.transactionBusy || !tab.connectionId) {
-    return;
+    return null;
   }
   tab.transactionBusy = true;
   try {
     await api.rollbackTransaction(tab.connectionId, tab.id);
+    tab.inTransaction = false;
+    tab.transactionStartedAt = null;
     status.value = "事务已回滚";
+    return null;
   } catch (reason) {
     status.value = String(reason);
+    return String(reason);
   } finally {
-    tab.inTransaction = false;
     tab.transactionBusy = false;
   }
 }
@@ -5952,7 +7116,7 @@ function onWindowKeydown(event: KeyboardEvent) {
     const key = event.key.toLowerCase();
     if (hasOpenModal.value) {
       if (
-        ["n", "t", "w", "r", "y", "m", "q", "o", "s"].includes(
+        ["n", "t", "w", "r", "y", "m", "q", "o", "s", "u"].includes(
           key,
         )
       ) {
@@ -5991,6 +7155,11 @@ function onWindowKeydown(event: KeyboardEvent) {
     if (key === "y" && !event.shiftKey) {
       event.preventDefault();
       void toggleHistory();
+      return;
+    }
+    if (key === "u" && event.shiftKey) {
+      event.preventDefault();
+      openUnsavedWork();
       return;
     }
     if (key === "m" && !event.shiftKey) {
@@ -6068,6 +7237,9 @@ function onWindowKeydown(event: KeyboardEvent) {
       const trigger = appContextMenu.value.target;
       closeAppContextMenu();
       trigger?.focus({ preventScroll: true });
+    }
+    if (!hasOpenModal.value && layout.rightOpen) {
+      historyOpen.value = false;
     }
     return;
   }
@@ -6227,6 +7399,7 @@ async function reopenClosedTab() {
     tab.sql = snapshot.sql;
     tab.filePath = snapshot.filePath;
     tab.savedSql = snapshot.savedSql;
+    tab.fileMtime = snapshot.fileMtime;
     tabs.value.push(tab);
     tabOrder.value.push(tab.id);
     if (snapshot.connectionId) {
@@ -6635,49 +7808,11 @@ function closeActiveWorkspaceTab() {
 }
 
 function closeWindow() {
-  const dirty = tabs.value.some(isQueryTabDirty);
-  const transaction = tabs.value.some(
-    (tab) => tab.inTransaction || tab.transactionBusy,
-  );
-  if (!dirty && !transaction) {
-    void getCurrentWindow().close();
-    return;
-  }
-  askConfirm({
-    title: "关闭窗口？",
-    message: dirty
-      ? "还有未保存的 SQL 文件修改，关闭后会丢失。"
-      : "还有未提交的事务，关闭后会被回滚。",
-    detail: "确定要关闭窗口吗？",
-    confirmText: "关闭",
-    danger: true,
-    action: () => {
-      void getCurrentWindow().close();
-    },
-  });
+  requestWindowClose("window");
 }
 
 function quitApp() {
-  const dirty = tabs.value.some(isQueryTabDirty);
-  const transaction = tabs.value.some(
-    (tab) => tab.inTransaction || tab.transactionBusy,
-  );
-  if (!dirty && !transaction) {
-    void api.quitApp();
-    return;
-  }
-  askConfirm({
-    title: "退出 mydb？",
-    message: dirty
-      ? "还有未保存的 SQL 文件修改，退出后会丢失。"
-      : "还有未提交的事务，退出后会被回滚。",
-    detail: "确定要退出 mydb 吗？",
-    confirmText: "退出",
-    danger: true,
-    action: () => {
-      void api.quitApp();
-    },
-  });
+  requestWindowClose("quit");
 }
 
 async function toggleFullscreen() {
@@ -6787,6 +7922,16 @@ const appActions = computed<AppAction[]>(() => {
       run: () => void openSqlFile(),
     },
     {
+      id: "sql-files-panel",
+      group: "query",
+      label: "SQL 文件面板与库…",
+      icon: "code",
+      priority: 3.5,
+      enabled: !redis,
+      disabledReason: redis ? "Redis 连接请使用命令控制台" : undefined,
+      run: openSqlFilesPanel,
+    },
+    {
       id: "save-sql",
       group: "query",
       label: "保存 SQL",
@@ -6878,10 +8023,19 @@ const appActions = computed<AppAction[]>(() => {
       icon: "history",
       shortcut: `${modifier}Y`,
       priority: 6,
-      enabled: !redis,
-      disabledReason: redis ? "Redis 连接暂不支持 SQL 历史" : undefined,
-      active: historyOpen.value,
+      enabled: true,
+      active: historyOpen.value && rightDockTab.value === "history",
       run: () => void toggleHistory(),
+    },
+    {
+      id: "unsaved-work",
+      group: "view",
+      label: "未提交工作…",
+      icon: "warning",
+      shortcut: `${modifier}${shift}U`,
+      priority: 7,
+      enabled: true,
+      run: openUnsavedWork,
     },
     {
       id: "structure-sync",
@@ -6930,6 +8084,15 @@ const appActions = computed<AppAction[]>(() => {
       run: () => {
         databaseDocsOpen.value = true;
       },
+    },
+    {
+      id: "restore-database",
+      group: "tools",
+      label: "备份与恢复…",
+      icon: "upload",
+      priority: 10.5,
+      enabled: true,
+      run: openRestoreDialog,
     },
     {
       id: "sql-snippets",
@@ -7078,14 +8241,17 @@ const hasOpenModal = computed(
     createNamespaceOpen.value ||
     Boolean(generateTarget.value) ||
     backupSettingsOpen.value ||
+    restoreOpen.value ||
     serverActivityOpen.value ||
     dataTransferOpen.value ||
     connectionTransferOpen.value ||
     globalSearchOpen.value ||
+    databaseSearchOpen.value ||
     aboutOpen.value ||
     shortcutHelpOpen.value ||
     duplicateOpen.value ||
     groupPromptOpen.value ||
+    unsavedWorkOpen.value ||
     Boolean(confirmRequest.value),
 );
 
@@ -7093,6 +8259,7 @@ const modalBlockedActionIds = new Set([
   "new-connection",
   "new-query",
   "open-sql-file",
+  "sql-files-panel",
   "save-sql",
   "save-sql-as",
   "reopen-closed-tab",
@@ -7104,9 +8271,11 @@ const modalBlockedActionIds = new Set([
   "data-transfer",
   "connection-transfer",
   "backup-settings",
+  "restore-database",
   "sql-snippets",
   "save-snippet",
   "global-search",
+  "database-search",
   "close-tab",
   "refresh",
   "er-diagram",
@@ -7127,6 +8296,7 @@ const modalBlockedActionIds = new Set([
   "settings",
   "close-window",
   "quit-app",
+  "unsaved-work",
   "command-palette",
   "toggle-sidebar",
   "toggle-objects",
@@ -7216,6 +8386,7 @@ const appMenus = computed<MenuBarMenu[]>(() => {
         fromAction("new-query"),
         { separator: true },
         fromAction("open-sql-file"),
+        fromAction("sql-files-panel"),
         {
           id: "execute-sql-file",
           label: "执行 SQL 文件…",
@@ -7264,6 +8435,15 @@ const appMenus = computed<MenuBarMenu[]>(() => {
           action: () => {
             backupSettingsOpen.value = true;
           },
+        },
+        {
+          id: "restore-database",
+          label: "备份与恢复…",
+          disabled: blockedByModal("restore-database"),
+          disabledReason: blockedByModal("restore-database")
+            ? "请先关闭当前对话框"
+            : undefined,
+          action: openRestoreDialog,
         },
         { separator: true },
         fromAction("close-tab"),
@@ -7415,6 +8595,7 @@ const appMenus = computed<MenuBarMenu[]>(() => {
       items: [
         fromAction("refresh"),
         fromAction("history"),
+        fromAction("unsaved-work"),
         {
           id: "command-palette",
           label: "命令面板…",
@@ -7522,6 +8703,17 @@ const appMenus = computed<MenuBarMenu[]>(() => {
             ? "请先关闭当前对话框"
             : "请选择 SQLite / MySQL / PostgreSQL 连接",
           action: openGlobalSearch,
+        },
+        {
+          id: "database-search",
+          label: "在数据库中搜索…",
+          disabled:
+            Boolean(databaseSearchReason.value) ||
+            blockedByModal("database-search"),
+          disabledReason: blockedByModal("database-search")
+            ? "请先关闭当前对话框"
+            : databaseSearchReason.value || undefined,
+          action: openDatabaseSearch,
         },
         {
           id: "settings",
@@ -7769,8 +8961,10 @@ const paletteActionIds = [
   "structure-sync",
   "data-sync",
   "history",
+  "unsaved-work",
   "import-data",
   "export-result",
+  "restore-database",
   "open-sql-file",
   "save-sql",
   "reopen-closed-tab",
@@ -7962,6 +9156,7 @@ async function bindMenuEvents() {
     }],
     ["menu:new-query", newQuery],
     ["menu:open-sql-file", () => void openSqlFile()],
+    ["menu:sql-files-panel", openSqlFilesPanel],
     ["menu:save-sql", saveActiveSql],
     ["menu:save-sql-as", saveActiveSqlAs],
     ["menu:reopen-closed-tab", () => void reopenClosedTab()],
@@ -7977,9 +9172,12 @@ async function bindMenuEvents() {
     ["menu:backup-settings", () => {
       backupSettingsOpen.value = true;
     }],
+    ["menu:restore-database", openRestoreDialog],
     ["menu:execute-sql-file", openSqlScriptDialog],
     ["menu:close-tab", closeActiveWorkspaceTab],
     ["menu:close-window", closeWindow],
+    ["menu:quit-app", quitApp],
+    ["menu:unsaved-work", openUnsavedWork],
     [
       "menu:refresh",
       () => {
@@ -8025,6 +9223,7 @@ async function bindMenuEvents() {
       databaseDocsOpen.value = true;
     }],
     ["menu:global-search", openGlobalSearch],
+    ["menu:database-search", openDatabaseSearch],
     [
       "menu:data-transfer",
       () => {
@@ -8138,6 +9337,7 @@ onMounted(async () => {
   window.addEventListener("contextmenu", openAppContextMenu);
   window.addEventListener("mousedown", onWindowMouseDown);
   window.addEventListener("keydown", onWindowKeydown);
+  window.addEventListener("focus", onWindowFocus);
   window.addEventListener("resize", closeAppContextMenu);
   window.addEventListener("resize", updateTabScroll);
   window.addEventListener("resize", updateViewportWidth);
@@ -8163,6 +9363,16 @@ onMounted(async () => {
   syncDomModalOpen();
 
   await bindMenuEvents();
+  try {
+    const unlistenClose = await getCurrentWindow().onCloseRequested((event) => {
+      if (closingConfirmed.value) return;
+      event.preventDefault();
+      requestWindowClose("window");
+    });
+    unlisteners.push(unlistenClose);
+  } catch {
+    // Outside Tauri (browser preview) there is no window close event.
+  }
   await nextTick();
   updateTabScroll();
 
@@ -8208,6 +9418,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(layoutSaveTimer);
   window.clearTimeout(menuSyncTimer);
   window.clearTimeout(locatedConnectionTimer);
+  clearAutoRefreshTimer();
   modalObserver?.disconnect();
   modalObserver = null;
   if (!standaloneQueryWindow) saveWorkspaceLayout(layout);
@@ -8215,6 +9426,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("contextmenu", openAppContextMenu);
   window.removeEventListener("mousedown", onWindowMouseDown);
   window.removeEventListener("keydown", onWindowKeydown);
+  window.removeEventListener("focus", onWindowFocus);
   window.removeEventListener("resize", closeAppContextMenu);
   window.removeEventListener("resize", updateTabScroll);
   window.removeEventListener("resize", updateViewportWidth);
@@ -8889,6 +10101,7 @@ onBeforeUnmount(() => {
             :database="mongoDatabase ?? selected?.database"
             :read-only="Boolean(selected?.readOnly)"
             @database-change="handleMongoDatabaseChange"
+            @object-change="handleMongoObjectChange"
             @status="status = $event"
             @open-settings="settingsOpen = true"
           />
@@ -8900,6 +10113,7 @@ onBeforeUnmount(() => {
             :database="redisDatabase ?? selected?.database"
             :read-only="Boolean(selected?.readOnly)"
             @database-change="handleRedisDatabaseChange"
+            @key-change="handleRedisKeyChange"
             @open-settings="settingsOpen = true"
           />
           <WorkspaceStart
@@ -8922,6 +10136,7 @@ onBeforeUnmount(() => {
           <template v-else>
             <ObjectBrowser
               v-if="selected"
+              ref="objectBrowserRef"
               :connection-id="selectedId ?? ''"
               :driver="selected?.driver ?? 'sqlite'"
               :tables="tables"
@@ -9001,7 +10216,12 @@ onBeforeUnmount(() => {
             :database="activeTab?.database ?? null"
             :schema="activeTab?.schema ?? null"
             :completion-tables="completionTables"
+            :connection-id="activeTab?.connectionId ?? null"
+            :read-only="
+              Boolean(connectionFor(activeTab?.connectionId ?? null)?.readOnly)
+            "
             :result="result"
+            :result-sql="activeTab?.resultSql ?? null"
             :result-sets="activeTab?.resultSets ?? []"
             :result-set-index="activeTab?.resultSetIndex ?? 0"
             :batch-error="activeTab?.batchError ?? null"
@@ -9026,6 +10246,13 @@ onBeforeUnmount(() => {
             :parameter-count="activeTab?.parameterCount ?? 0"
             :script-continue-on-error="queryScriptOptions.continueOnError"
             :script-wrap-in-transaction="queryScriptOptions.wrapInTransaction"
+            :auto-refresh-enabled="autoRefreshEnabled"
+            :auto-refresh-interval="autoRefresh.intervalSeconds"
+            :auto-refresh-loading="autoRefreshLoading"
+            :auto-refresh-disabled-reason="autoRefreshDisabledReason"
+            :auto-refresh-failure-count="autoRefreshFailureCount"
+            @auto-refresh-now="refreshQueryNow"
+            @auto-refresh-interval="setAutoRefreshInterval"
             @update:sql="sql = $event"
             @selection="handleSqlSelection"
             @run="runQuery"
@@ -9033,6 +10260,7 @@ onBeforeUnmount(() => {
             @run-tab="runWholeTab"
             @stop="stopActiveQuery"
             @open-snippets="openSnippetLibrary"
+            @open-files="openSqlFilesPanel"
             @open-format-settings="openFormatSettings"
             @open-parameters="openParametersForActive"
             @update:script-continue-on-error="setScriptContinueOnError"
@@ -9062,6 +10290,7 @@ onBeforeUnmount(() => {
             @select-pin="
               activeTab && selectPinnedResult(activeTab, $event)
             "
+            @apply-result-edits="applyResultEdits"
           />
           <div
             v-show="viewMode === 'table'"
@@ -9102,6 +10331,7 @@ onBeforeUnmount(() => {
                 v-if="tab.mode === 'data'"
                 :ref="(element) => setTableDataRef(tab.id, element)"
                 :connection-id="tab.connectionId ?? ''"
+                :connection-label="connectionFor(tab.connectionId)?.name"
                 :table="tab.table.name"
                 :table-kind="tab.table.kind"
                 :read-only="Boolean(connectionFor(tab.connectionId)?.readOnly)"
@@ -9112,6 +10342,7 @@ onBeforeUnmount(() => {
                 :tables="tables"
                 :initial-filter="tab.linkedFilter ?? undefined"
                 :linked-filter-label="tab.linkedFilterLabel ?? undefined"
+                @pending-count="onTablePendingCount(tab.id, $event)"
                 @open-linked-table="openLinkedTable"
                 @connection-error="reportConnectionError($event)"
                 @generate-data="
@@ -9226,7 +10457,14 @@ onBeforeUnmount(() => {
                       driverForConnection(splitView.query.connectionId)
                     "
                     :completion-tables="completionTables"
+                    :connection-id="splitView.query.connectionId"
+                    :read-only="
+                      Boolean(
+                        connectionFor(splitView.query.connectionId)?.readOnly,
+                      )
+                    "
                     :result="splitView.query.result"
+                    :result-sql="splitView.query.resultSql"
                     :result-sets="splitView.query.resultSets"
                     :result-set-index="splitView.query.resultSetIndex"
                     :batch-error="splitView.query.batchError"
@@ -9253,6 +10491,11 @@ onBeforeUnmount(() => {
                     :parameter-count="splitView.query.parameterCount ?? 0"
                     :script-continue-on-error="queryScriptOptions.continueOnError"
                     :script-wrap-in-transaction="queryScriptOptions.wrapInTransaction"
+                    :auto-refresh-enabled="false"
+                    :auto-refresh-interval="autoRefresh.intervalSeconds"
+                    :auto-refresh-loading="false"
+                    auto-refresh-disabled-reason="分屏中暂不支持自动刷新"
+                    :auto-refresh-failure-count="0"
                     @update:sql="updateSplitSql"
                     @selection="updateSplitSelection"
                     @run="runSplitQuery"
@@ -9260,6 +10503,7 @@ onBeforeUnmount(() => {
                     @run-tab="runSplitTab"
                     @stop="stopSplitQuery"
                     @open-snippets="openSnippetLibrary"
+                    @open-files="openSqlFilesPanel"
                     @open-format-settings="openFormatSettings"
                     @open-parameters="openParametersForSplit"
                     @update:script-continue-on-error="setScriptContinueOnError"
@@ -9284,6 +10528,7 @@ onBeforeUnmount(() => {
                       renameSplitResult($event.id, $event.name)
                     "
                     @select-pin="selectSplitPinnedResult($event)"
+                    @apply-result-edits="applyResultEdits"
                   />
                 </template>
                 <template v-else-if="splitView.kind === 'er'">
@@ -9371,25 +10616,52 @@ onBeforeUnmount(() => {
           />
 
           <ResizeHandle
-            v-if="viewMode !== 'empty' && connections.length > 0 && historyOpen && !isRedisConnection && !isMongoConnection"
+            v-if="
+              connections.length > 0 &&
+              historyOpen &&
+              (viewMode !== 'empty' || isRedisConnection || isMongoConnection)
+            "
             class="resize-handle-right"
             orientation="vertical"
             invert
             :value="effectiveWidths.right"
             :min="260"
             :max="520"
-            label="调整右侧面板宽度"
+            label="调整右侧工作台宽度"
             @update:value="layout.rightWidth = $event"
             @reset="layout.rightWidth = 320"
           />
-          <HistoryPanel
-            v-if="viewMode !== 'empty' && connections.length > 0 && !isRedisConnection && !isMongoConnection"
+          <RightDock
+            v-if="
+              connections.length > 0 &&
+              (viewMode !== 'empty' || isRedisConnection || isMongoConnection)
+            "
             :open="historyOpen"
+            :tab="rightDockTab"
             :entries="historyEntries"
-            :loading="historyLoading"
-            @close="historyOpen = false"
-            @select="useHistory"
-            @clear="handleClearHistory"
+            :history-loading="historyLoading"
+            :history-search="historySearch"
+            :history-only-current="historyOnlyCurrent"
+            :selected-connection-id="selectedId"
+            :connection-name="selected?.name ?? ''"
+            :driver="selected?.driver ?? null"
+            :read-only="Boolean(selected?.readOnly)"
+            :scope="connectionChipScope"
+            :object="dockObject"
+            :connection-status="connectionStatus"
+            @close="closeRightDock"
+            @update:tab="rightDockTab = $event"
+            @update:history-search="historySearch = $event"
+            @update:history-only-current="historyOnlyCurrent = $event"
+            @select-history="useHistory"
+            @delete-history="handleDeleteHistory"
+            @clear-history="handleClearHistory"
+            @clear-history-current="handleClearHistoryForConnection"
+            @status="status = $event"
+            @reconnect="reconnectActiveConnection(false)"
+            @open-structure="handleDockOpenStructure"
+            @locate="handleDockLocate"
+            @open-server-activity="openServerActivity"
           />
         </div>
 
@@ -9415,6 +10687,8 @@ onBeforeUnmount(() => {
           "
           :running="viewMode === 'sql' && (activeTab?.running ?? false)"
           :error="viewMode === 'sql' ? queryError : null"
+          :unsaved-work-count="unsavedWorkCount"
+          @open-unsaved-work="openUnsavedWork"
         />
       </section>
     </div>
@@ -9761,18 +11035,27 @@ onBeforeUnmount(() => {
       "
     />
 
-    <ConfirmDialog
-      :open="!!confirmRequest"
-      :title="confirmRequest?.title ?? ''"
-      :message="confirmRequest?.message ?? ''"
-      :detail="confirmRequest?.detail ?? null"
-      :confirm-text="confirmRequest?.confirmText"
-      :cancel-text="confirmRequest?.cancelText"
-      :extra-text="confirmRequest?.extraText"
-      :danger="confirmRequest?.danger !== false"
-      @confirm="runConfirmed"
-      @extra="runConfirmExtra"
-      @cancel="confirmRequest = null"
+    <UnsavedWorkDialog
+      :open="unsavedWorkOpen"
+      :transactions="unsavedWork.transactions"
+      :table-data="unsavedWork.tableData"
+      :sql-files="unsavedWork.sqlFiles"
+      :running="unsavedWork.running"
+      :counts="unsavedWork.counts"
+      :total="unsavedWork.total"
+      :truncated="unsavedWork.truncated"
+      :busy-key="unsavedWorkBusyKey"
+      :errors="unsavedWorkErrors"
+      :suspended="!!confirmRequest"
+      @close="unsavedWorkOpen = false"
+      @refresh="refreshUnsavedWork"
+      @focus="focusUnsavedWorkItem"
+      @commit-transaction="requestCommitUnsavedTransaction"
+      @rollback-transaction="requestRollbackUnsavedTransaction"
+      @submit-table="submitUnsavedTableData"
+      @discard-table="requestDiscardUnsavedTableData"
+      @save-file="saveUnsavedSqlFile"
+      @stop-query="stopUnsavedRunningQuery"
     />
 
     <CreateTableDialog
@@ -9811,6 +11094,20 @@ onBeforeUnmount(() => {
       :scope-label="connectionChipScope || selected.name"
       @close="globalSearchOpen = false"
       @choose="chooseGlobalSearchHit"
+    />
+
+    <DatabaseSearchDialog
+      v-if="selected"
+      :open="databaseSearchOpen"
+      :connection-id="selectedId ?? ''"
+      :connection-name="selected.name"
+      :driver="selected?.driver ?? 'sqlite'"
+      :database="activeDatabase"
+      :schema="activeSchema"
+      :tables="tables"
+      @close="databaseSearchOpen = false"
+      @open-table="handleDatabaseSearchOpenTable"
+      @open-structure="handleDatabaseSearchOpenStructure"
     />
 
     <ImportWizardDialog
@@ -9912,12 +11209,36 @@ onBeforeUnmount(() => {
       @executed="handleSqlScriptExecuted"
     />
 
+    <SqlFilesDialog
+      :open="sqlFilesOpen"
+      :active-file-path="activeTab?.filePath ?? null"
+      :active-sql="activeTab?.sql ?? ''"
+      :active-title="activeTab?.title ?? '查询'"
+      @close="sqlFilesOpen = false"
+      @open-file="openSqlFilePath"
+      @open-saved-sql="openSavedSql"
+    />
+
     <BackupSettingsDialog
       :open="backupSettingsOpen"
       :connections="connections"
       :default-connection-id="selectedId"
       @close="backupSettingsOpen = false"
       @restore="restoreBackupFile"
+    />
+
+    <RestoreDialog
+      :open="restoreOpen"
+      :connections="connections"
+      :default-connection-id="selectedId"
+      :initial-path="restoreInitialPath"
+      :initial-connection-id="restoreInitialConnectionId"
+      @close="
+        restoreOpen = false;
+        restoreInitialPath = null;
+        restoreInitialConnectionId = null;
+      "
+      @restored="handleRestoreCompleted"
     />
 
     <SqlSnippetDialog
@@ -9949,6 +11270,7 @@ onBeforeUnmount(() => {
         settingsOpen = false;
         formatSettingsOpen = true;
       "
+      @history-retention-change="loadHistory(true)"
     />
 
     <ObjectSourceDialog
@@ -10037,6 +11359,22 @@ onBeforeUnmount(() => {
       :current-connection-id="selectedId ?? ''"
       :initial-table="activeTable?.kind === 'table' ? activeTable.name : ''"
       @close="dataSyncOpen = false"
+    />
+
+    <!-- Kept last so confirmations (including the window close guard) always
+         render above any other dialog. -->
+    <ConfirmDialog
+      :open="!!confirmRequest"
+      :title="confirmRequest?.title ?? ''"
+      :message="confirmRequest?.message ?? ''"
+      :detail="confirmRequest?.detail ?? null"
+      :confirm-text="confirmRequest?.confirmText"
+      :cancel-text="confirmRequest?.cancelText"
+      :extra-text="confirmRequest?.extraText"
+      :danger="confirmRequest?.danger !== false"
+      @confirm="runConfirmed"
+      @extra="runConfirmExtra"
+      @cancel="confirmRequest = null"
     />
 
     <div

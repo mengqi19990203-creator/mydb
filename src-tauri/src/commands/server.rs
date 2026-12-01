@@ -4,6 +4,7 @@ use crate::models::{
 };
 use crate::storage;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, State};
 
@@ -79,22 +80,39 @@ fn sanitize_grant(line: &str) -> Option<String> {
     Some(line.to_string())
 }
 
-#[tauri::command]
-pub async fn server_overview(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    connection_id: String,
-) -> Result<ServerOverview, String> {
-    let driver_kind = driver_for_connection(&app, &connection_id)?;
-    let driver = driver_for(&app, &state, &connection_id).await?;
-    let mut metrics = Vec::new();
+/// Raw server metrics shared by the server activity dialog and the right
+/// dock info panel. Collecting never advances the QPS sample state; callers
+/// decide whether the sample is a real refresh.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerSnapshot {
+    pub driver: String,
+    pub version: String,
+    pub current_user: String,
+    pub current_database: String,
+    pub current_schema: Option<String>,
+    pub uptime_seconds: Option<u64>,
+    pub connections: Option<u64>,
+    pub running_threads: Option<u64>,
+    pub total_queries: Option<u64>,
+    pub slow_queries: Option<u64>,
+    pub max_connections: Option<u64>,
+    pub cache_hit_percent: Option<f64>,
+    pub data_size_bytes: Option<u64>,
+    pub index_size_bytes: Option<u64>,
+    pub database_size_bytes: Option<u64>,
+    pub table_count: Option<u64>,
+    pub top_tables: Vec<ServerTopTable>,
+    pub active_sessions: Option<u64>,
+    pub idle_sessions: Option<u64>,
+    pub qps_counter: Option<u64>,
+    pub sampled_at: String,
+}
+
+pub(crate) async fn collect_server_snapshot(
+    driver: &Arc<dyn crate::db::DatabaseDriver>,
+    driver_kind: &str,
+) -> Result<ServerSnapshot, String> {
     let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
-    let previous = state
-        .server_samples
-        .lock()
-        .await
-        .get(&connection_id)
-        .copied();
 
     if driver_kind == "mysql" {
         let basic = driver
@@ -103,9 +121,12 @@ pub async fn server_overview(
                 10,
             )
             .await?;
-        let mut counter: Option<u64> = None;
+        let mut uptime_seconds: Option<u64> = None;
+        let mut connections: Option<u64> = None;
+        let mut running_threads: Option<u64> = None;
+        let mut total_queries: Option<u64> = None;
+        let mut slow_queries: Option<u64> = None;
         let mut cache_hit_percent = None;
-        let mut running = None;
 
         if let Ok(status) = driver
             .execute(
@@ -123,32 +144,11 @@ pub async fn server_overview(
                 let label = cell(&status, row, 0);
                 let value = cell(&status, row, 1);
                 match label.as_str() {
-                    "Uptime" => metrics.push(ServerMetric {
-                        label: "运行时长（秒）".to_string(),
-                        value,
-                    }),
-                    "Threads_connected" => metrics.push(ServerMetric {
-                        label: "当前连接数".to_string(),
-                        value,
-                    }),
-                    "Threads_running" => {
-                        running = value.parse::<u64>().ok();
-                        metrics.push(ServerMetric {
-                            label: "运行中线程".to_string(),
-                            value,
-                        });
-                    }
-                    "Questions" => {
-                        counter = value.parse::<u64>().ok();
-                        metrics.push(ServerMetric {
-                            label: "累计查询数".to_string(),
-                            value,
-                        });
-                    }
-                    "Slow_queries" => metrics.push(ServerMetric {
-                        label: "慢查询数".to_string(),
-                        value,
-                    }),
+                    "Uptime" => uptime_seconds = value.parse().ok(),
+                    "Threads_connected" => connections = value.parse().ok(),
+                    "Threads_running" => running_threads = value.parse().ok(),
+                    "Questions" => total_queries = value.parse().ok(),
+                    "Slow_queries" => slow_queries = value.parse().ok(),
                     "Innodb_buffer_pool_read_requests" => {
                         buffer_requests = value.parse::<f64>().ok();
                     }
@@ -174,7 +174,8 @@ pub async fn server_overview(
 
         let size = driver
             .execute(
-                "SELECT COALESCE(SUM(data_length + index_length), 0) AS bytes, \
+                "SELECT COALESCE(SUM(data_length), 0) AS data_bytes, \
+                        COALESCE(SUM(index_length), 0) AS index_bytes, \
                         COUNT(*) AS table_count \
                  FROM information_schema.tables \
                  WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
@@ -182,8 +183,13 @@ pub async fn server_overview(
             )
             .await
             .ok();
-        let database_size_bytes = size.as_ref().and_then(|result| number_cell(result, 0, 0));
-        let table_count = size.as_ref().and_then(|result| number_cell(result, 0, 1));
+        let data_size_bytes = size.as_ref().and_then(|result| number_cell(result, 0, 0));
+        let index_size_bytes = size.as_ref().and_then(|result| number_cell(result, 0, 1));
+        let table_count = size.as_ref().and_then(|result| number_cell(result, 0, 2));
+        let database_size_bytes = match (data_size_bytes, index_size_bytes) {
+            (Some(data), Some(index)) => Some(data.saturating_add(index)),
+            _ => None,
+        };
 
         let top_tables = driver
             .execute(
@@ -210,48 +216,28 @@ pub async fn server_overview(
             })
             .unwrap_or_default();
 
-        let connections = metrics
-            .iter()
-            .find(|metric| metric.label == "当前连接数")
-            .and_then(|metric| metric.value.parse::<f64>().ok());
-        let connection_usage_percent = match (connections, max_connections) {
-            (Some(current), Some(max)) => percent(current, max as f64),
-            _ => None,
-        };
-        let now = Instant::now();
-        let qps = previous.and_then(|(at, count)| {
-            let seconds = now.duration_since(at).as_secs_f64();
-            let current = counter?;
-            if seconds >= 0.5 && current >= count {
-                Some(((current - count) as f64 / seconds * 10.0).round() / 10.0)
-            } else {
-                None
-            }
-        });
-        if let Some(current) = counter {
-            state
-                .server_samples
-                .lock()
-                .await
-                .insert(connection_id.clone(), (now, current));
-        }
-
-        return Ok(ServerOverview {
-            driver: driver_kind,
+        return Ok(ServerSnapshot {
+            driver: driver_kind.to_string(),
             version: cell(&basic, 0, 0),
             current_user: cell(&basic, 0, 1),
             current_database: cell(&basic, 0, 2),
-            metrics,
-            sampled_at,
+            current_schema: None,
+            uptime_seconds,
+            connections,
+            running_threads,
+            total_queries,
+            slow_queries,
             max_connections,
-            connection_usage_percent,
+            cache_hit_percent,
+            data_size_bytes,
+            index_size_bytes,
             database_size_bytes,
             table_count,
-            qps,
-            cache_hit_percent,
-            active_sessions: running,
-            idle_sessions: None,
             top_tables,
+            active_sessions: running_threads,
+            idle_sessions: None,
+            qps_counter: total_queries,
+            sampled_at,
         });
     }
 
@@ -262,28 +248,22 @@ pub async fn server_overview(
                     current_setting('max_connections')::bigint AS max_connections, \
                     (SELECT count(*) FROM pg_stat_activity) AS connections, \
                     (SELECT count(*) FROM pg_stat_activity WHERE state = 'active') AS active, \
-                    (SELECT count(*) FROM pg_stat_activity WHERE state = 'idle') AS idle",
+                    (SELECT count(*) FROM pg_stat_activity WHERE state = 'idle') AS idle, \
+                    current_schema() AS schema",
             10,
         )
         .await?;
-    metrics.push(ServerMetric {
-        label: "运行时长（秒）".to_string(),
-        value: cell(&basic, 0, 3),
-    });
-    metrics.push(ServerMetric {
-        label: "当前连接数".to_string(),
-        value: cell(&basic, 0, 5),
-    });
+    let uptime_seconds = number_cell(&basic, 0, 3);
     let max_connections = number_cell(&basic, 0, 4);
+    let connections = number_cell(&basic, 0, 5);
     let active_sessions = number_cell(&basic, 0, 6);
     let idle_sessions = number_cell(&basic, 0, 7);
-    let connections = number_cell(&basic, 0, 5);
-    let connection_usage_percent = match (connections, max_connections) {
-        (Some(current), Some(max)) => percent(current as f64, max as f64),
-        _ => None,
+    let current_schema = {
+        let value = cell(&basic, 0, 8);
+        (!value.is_empty()).then_some(value)
     };
 
-    let mut counter: Option<u64> = None;
+    let mut qps_counter: Option<u64> = None;
     let mut database_size_bytes = None;
     let mut cache_hit_percent = None;
     if let Ok(stats) = driver
@@ -302,7 +282,7 @@ pub async fn server_overview(
         if let (Some(hit), Some(read)) = (hit, read) {
             cache_hit_percent = percent(hit, hit + read);
         }
-        counter = number_cell(&stats, 0, 3);
+        qps_counter = number_cell(&stats, 0, 3);
     }
 
     let table_count = driver
@@ -341,17 +321,96 @@ pub async fn server_overview(
         })
         .unwrap_or_default();
 
+    Ok(ServerSnapshot {
+        driver: driver_kind.to_string(),
+        version: cell(&basic, 0, 0),
+        current_user: cell(&basic, 0, 1),
+        current_database: cell(&basic, 0, 2),
+        current_schema,
+        uptime_seconds,
+        connections,
+        running_threads: active_sessions,
+        total_queries: None,
+        slow_queries: None,
+        max_connections,
+        cache_hit_percent,
+        data_size_bytes: database_size_bytes,
+        index_size_bytes: None,
+        database_size_bytes,
+        table_count,
+        top_tables,
+        active_sessions,
+        idle_sessions,
+        qps_counter,
+        sampled_at,
+    })
+}
+
+#[tauri::command]
+pub async fn server_overview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<ServerOverview, String> {
+    let driver_kind = driver_for_connection(&app, &connection_id)?;
+    let driver = driver_for(&app, &state, &connection_id).await?;
+    let snapshot = collect_server_snapshot(&driver, &driver_kind).await?;
+
+    let mut metrics = Vec::new();
+    if snapshot.driver == "mysql" {
+        for (present, label) in [
+            (snapshot.uptime_seconds, "运行时长（秒）"),
+            (snapshot.connections, "当前连接数"),
+            (snapshot.running_threads, "运行中线程"),
+            (snapshot.total_queries, "累计查询数"),
+            (snapshot.slow_queries, "慢查询数"),
+        ] {
+            if let Some(value) = present {
+                metrics.push(ServerMetric {
+                    label: label.to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
+    } else {
+        metrics.push(ServerMetric {
+            label: "运行时长（秒）".to_string(),
+            value: snapshot
+                .uptime_seconds
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        });
+        metrics.push(ServerMetric {
+            label: "当前连接数".to_string(),
+            value: snapshot
+                .connections
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        });
+    }
+
+    let connection_usage_percent = match (snapshot.connections, snapshot.max_connections) {
+        (Some(current), Some(max)) => percent(current as f64, max as f64),
+        _ => None,
+    };
+
     let now = Instant::now();
+    let previous = state
+        .server_samples
+        .lock()
+        .await
+        .get(&connection_id)
+        .copied();
     let qps = previous.and_then(|(at, count)| {
         let seconds = now.duration_since(at).as_secs_f64();
-        let current = counter?;
+        let current = snapshot.qps_counter?;
         if seconds >= 0.5 && current >= count {
             Some(((current - count) as f64 / seconds * 10.0).round() / 10.0)
         } else {
             None
         }
     });
-    if let Some(current) = counter {
+    if let Some(current) = snapshot.qps_counter {
         state
             .server_samples
             .lock()
@@ -360,21 +419,21 @@ pub async fn server_overview(
     }
 
     Ok(ServerOverview {
-        driver: driver_kind,
-        version: cell(&basic, 0, 0),
-        current_user: cell(&basic, 0, 1),
-        current_database: cell(&basic, 0, 2),
+        driver: snapshot.driver,
+        version: snapshot.version,
+        current_user: snapshot.current_user,
+        current_database: snapshot.current_database,
         metrics,
-        sampled_at,
-        max_connections,
+        sampled_at: snapshot.sampled_at,
+        max_connections: snapshot.max_connections,
         connection_usage_percent,
-        database_size_bytes,
-        table_count,
+        database_size_bytes: snapshot.database_size_bytes,
+        table_count: snapshot.table_count,
         qps,
-        cache_hit_percent,
-        active_sessions,
-        idle_sessions,
-        top_tables,
+        cache_hit_percent: snapshot.cache_hit_percent,
+        active_sessions: snapshot.active_sessions,
+        idle_sessions: snapshot.idle_sessions,
+        top_tables: snapshot.top_tables,
     })
 }
 

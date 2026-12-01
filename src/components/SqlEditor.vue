@@ -352,6 +352,7 @@ function insertAtCursor(text: string): boolean {
 }
 
 defineExpose({
+  focus: () => view?.focus(),
   runCommand,
   formatSql,
   insertSnippet,

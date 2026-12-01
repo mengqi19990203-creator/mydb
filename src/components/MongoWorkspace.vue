@@ -30,6 +30,9 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   "database-change": [database: string];
+  "object-change": [
+    object: { database: string; name: string; kind: string } | null,
+  ];
   status: [message: string];
   "open-settings": [];
 }>();
@@ -42,6 +45,23 @@ const collectionSearch = ref("");
 const collectionsLoading = ref(false);
 const collectionsError = ref("");
 const selectedCollection = ref<MongoCollectionInfo | null>(null);
+
+watch(
+  [() => database.value, () => selectedCollection.value?.name ?? "", () => selectedCollection.value?.kind ?? ""],
+  () => {
+    const collection = selectedCollection.value;
+    emit(
+      "object-change",
+      collection && database.value
+        ? {
+            database: database.value,
+            name: collection.name,
+            kind: collection.kind,
+          }
+        : null,
+    );
+  },
+);
 const mode = ref<"documents" | "console" | "aggregation" | "indexes" | "gridfs">("documents");
 const vFocus = {
   mounted: (element: HTMLInputElement) => element.focus(),

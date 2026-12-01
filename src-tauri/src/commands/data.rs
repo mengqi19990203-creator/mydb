@@ -1,7 +1,10 @@
+use super::query::ensure_query_allowed;
 use super::{AppState, driver_for, ensure_writable};
+use crate::conditional_update;
+use crate::db::DatabaseDriver;
 use crate::models::{
-    ColumnInfo, ColumnValue, ErDiagram, PendingTableChange, ScopeForeignKey, TableChangeResult,
-    TableRows, TableSort, TableStructure,
+    ColumnInfo, ColumnValue, ConditionalUpdatePreview, ConditionalUpdateResult, ErDiagram,
+    PendingTableChange, ScopeForeignKey, TableChangeResult, TableRows, TableSort, TableStructure,
 };
 use crate::storage;
 use serde_json::Value;
@@ -105,6 +108,137 @@ pub async fn apply_table_changes(
     let driver = driver_for(&app, &state, &connection_id).await?;
     let applied = driver.apply_table_changes(&table, &changes).await?;
     Ok(TableChangeResult { applied })
+}
+
+struct ConditionalUpdatePlan {
+    driver: Arc<dyn DatabaseDriver>,
+    count_sql: String,
+    update_sql: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plan_conditional_update(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    connection_id: &str,
+    table: &str,
+    database: Option<&str>,
+    schema: Option<&str>,
+    column: &str,
+    value: &Value,
+    use_null: bool,
+    where_clause: &str,
+) -> Result<ConditionalUpdatePlan, String> {
+    ensure_table(table)?;
+    ensure_writable(app, connection_id)?;
+    let driver_kind = connection_driver(app, connection_id)?;
+    let where_clause = conditional_update::validate_where(&driver_kind, where_clause)?;
+    let driver = driver_for(app, state, connection_id).await?;
+    let columns = driver.list_columns(table).await?;
+    conditional_update::ensure_update_column(&columns, column)?;
+    let table_ref =
+        conditional_update::qualified_table(&driver_kind, table, database, schema)?;
+    let literal = if use_null {
+        "NULL".to_string()
+    } else {
+        conditional_update::sql_literal(&driver_kind, value)?
+    };
+    Ok(ConditionalUpdatePlan {
+        driver,
+        count_sql: conditional_update::build_count_sql(&table_ref, &where_clause),
+        update_sql: conditional_update::build_update_sql(
+            &driver_kind,
+            &table_ref,
+            column,
+            &literal,
+            &where_clause,
+        ),
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn preview_conditional_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    table: String,
+    database: Option<String>,
+    schema: Option<String>,
+    column: String,
+    value: Value,
+    use_null: bool,
+    where_clause: String,
+) -> Result<ConditionalUpdatePreview, String> {
+    let plan = plan_conditional_update(
+        &app,
+        &state,
+        &connection_id,
+        &table,
+        database.as_deref(),
+        schema.as_deref(),
+        &column,
+        &value,
+        use_null,
+        &where_clause,
+    )
+    .await?;
+    let result = plan.driver.execute(&plan.count_sql, 1).await?;
+    let count = result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(json_count)
+        .ok_or_else(|| "无法读取影响行数".to_string())?;
+    Ok(ConditionalUpdatePreview {
+        count,
+        sql: plan.update_sql,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_conditional_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    table: String,
+    database: Option<String>,
+    schema: Option<String>,
+    column: String,
+    value: Value,
+    use_null: bool,
+    where_clause: String,
+) -> Result<ConditionalUpdateResult, String> {
+    let plan = plan_conditional_update(
+        &app,
+        &state,
+        &connection_id,
+        &table,
+        database.as_deref(),
+        schema.as_deref(),
+        &column,
+        &value,
+        use_null,
+        &where_clause,
+    )
+    .await?;
+    ensure_query_allowed(&app, &connection_id, &plan.update_sql)?;
+    let result = plan.driver.execute(&plan.update_sql, 1).await?;
+    Ok(ConditionalUpdateResult {
+        affected: result.rows_affected,
+        sql: plan.update_sql,
+    })
+}
+
+fn json_count(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_i64().filter(|value| *value >= 0).map(|value| value as u64)),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 #[tauri::command]

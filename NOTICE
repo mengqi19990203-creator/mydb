@@ -1,0 +1,87 @@
+mydb
+Copyright 2026 mydb contributors
+
+This product includes software derived from DBX
+(https://github.com/t8y2/dbx), licensed under the Apache License, Version 2.0.
+
+Derived portions:
+- src-tauri/src/query_editability.rs
+  SQL query editability analysis (single-table detection, PRIMARY KEY and
+  returned-column checks, read-only reasons) derived from
+  crates/dbx-sql-core/src/sql_editability.rs. Copied without functional
+  changes, with mydb-specific scope checks added in
+  src-tauri/src/commands/query.rs.
+- src-tauri/src/conditional_update.rs
+  Conditional bulk update / COUNT SQL builder logic derived from
+  crates/dbx-sql-data/src/data_grid_sql.rs
+  (build_data_grid_conditional_update_sql, build_data_grid_count_sql).
+  Reimplemented for MySQL, PostgreSQL and SQLite, and modified for mydb.
+- src-tauri/src/history.rs
+  History retention options, entry loading / clearing / deletion logic and
+  the serialized history file writes are derived from
+  crates/dbx-core/src/persistence/history.rs and
+  src-tauri/src/commands/history.rs. Reimplemented for mydb's single-file
+  history store, with retention trimming and per-connection clearing added.
+- src-tauri/src/settings.rs
+  Validated settings persistence shape derived from
+  src-tauri/src/commands/app_settings.rs. Modified for mydb's minimal
+  settings file.
+- src-tauri/src/commands/history.rs
+  History command signatures derived from DBX's Tauri history commands.
+  Extended with per-connection clearing and retention settings for mydb.
+- src-tauri/src/database_search.rs
+  Database table-data search conditions, LIKE escaping, result-row WHERE
+  filters and schema structure-search SQL derived from
+  crates/dbx-sql-data/src/database_search_sql.rs and
+  database_structure_search_sql.rs. Trimmed to mydb's SQLite / MySQL /
+  PostgreSQL drivers and modified for mydb.
+- src-tauri/src/commands/database_search.rs
+  Search orchestration (per-table scanning, preview projection, structure
+  metadata mapping and error collection) derived from DBX's
+  src/lib/databaseSearch.ts. Reimplemented on mydb's driver trait and
+  modified with table / row budgets and batched calls.
+- src/components/DatabaseSearchDialog.vue
+  Structure / data search dialog layout and interaction patterns adapted
+  from DBX's frontend database search UI, rewritten for mydb's Vue 3
+  components, API layer and table-open flow.
+- src/lib/grid-snapshot.ts
+  Grid snapshot palette, GRID_SNAPSHOT_CSS, formatGridSnapshotValue and
+  renderGridSnapshotHtml derived from
+  apps/desktop/src/lib/gridSnapshot/gridSnapshot.ts; snapshotElementToPng
+  and the PNG copy / save helpers derived from
+  apps/desktop/src/lib/codeSnapshot/codeSnapshot.ts. Class names renamed
+  to mydb-grid-snapshot and adapted for mydb's result grid data and
+  binary-file saving.
+- src/components/GridSnapshotDialog.vue
+  Snapshot option set and interaction patterns adapted from DBX's
+  GridSnapshotDialog.vue, rewritten for mydb's Vue 3 modal and API layer.
+- src/components/AutoRefreshControl.vue
+  Refresh button + interval dropdown interaction adapted from DBX's
+  AutoRefreshControl.vue and useDataGridAutoRefresh.ts, rewritten for
+  mydb's query tab lifecycle.
+- src-tauri/src/redis_client.rs
+  Redis slowlog entry parsing (RedisSlowlogEntry, parse_slowlog_entry,
+  parse_slowlog_entries and slowlog_get) derived from
+  crates/dbx-driver-redis/src/lib.rs (get_slowlog). Adapted to mydb's
+  redis crate value types, error messages and cached connection.
+- src/components/RedisSlowlogDialog.vue
+  Slowlog table sorting, client-column visibility, detail view and copy
+  command interaction adapted from DBX's RedisSlowlogPanel.vue, rewritten
+  for mydb's Vue 3 modal, API layer and read-only handling.
+- src-tauri/src/navicat_nb3.rs
+  Navicat .nb3 archive reading (POSIX tar members, meta.json manifest,
+  gzip metadata and data chunks, SHA-1 checks) and restore-SQL rendering
+  derived from crates/dbx-core/src/data/navicat_nb3.rs. Trimmed to the
+  reader / renderer used by mydb's restore flow and modified for mydb's
+  error messages and restore options.
+
+DBX is distributed under the Apache License, Version 2.0. A copy of the
+license is available at https://www.apache.org/licenses/LICENSE-2.0 and in
+the LICENSE file of this repository.
+
+Bundled dependencies:
+- dom-to-image-more 3.11.0 (MIT License,
+  https://github.com/1904labs/dom-to-image-more)
+  Bundled as an npm dependency and used at runtime to render grid
+  snapshots to PNG. It is distributed under its own license and is not
+  modified or inlined into mydb source files.

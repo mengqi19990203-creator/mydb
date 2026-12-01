@@ -1,3 +1,7 @@
+// Slowlog entry parsing (RedisSlowlogEntry / parse_slowlog_* / slowlog_get)
+// is derived from DBX (Apache-2.0), crates/dbx-driver-redis/src/lib.rs
+// (get_slowlog). Adapted to mydb's redis crate types and connection cache.
+
 use crate::models::ConnectionConfig;
 use redis::aio::MultiplexedConnection;
 use redis::{ConnectionAddr, ConnectionInfo, RedisConnectionInfo};
@@ -63,6 +67,17 @@ pub struct RedisKeyDetail {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RedisKeyInfo {
+    pub key: String,
+    pub key_type: String,
+    pub ttl: i64,
+    pub encoding: Option<String>,
+    pub memory_bytes: Option<u64>,
+    pub length: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RedisCommandResult {
     pub output: String,
     pub elapsed_ms: u64,
@@ -82,6 +97,17 @@ pub struct RedisDatabases {
     pub databases: Vec<RedisDatabaseInfo>,
     pub count: i64,
     pub cluster: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisSlowlogEntry {
+    pub id: u64,
+    pub timestamp: i64,
+    pub duration_micros: u64,
+    pub command: String,
+    pub client_addr: Option<String>,
+    pub client_name: Option<String>,
 }
 
 fn redis_error(context: &str, error: redis::RedisError) -> String {
@@ -617,6 +643,80 @@ pub async fn key_detail(
     })
 }
 
+/// Read-only key metadata for the right dock object panel. Unlike
+/// `key_detail`, it never reads the value bytes.
+pub async fn key_info(
+    connection: &mut MultiplexedConnection,
+    key: &str,
+) -> Result<RedisKeyInfo, String> {
+    let key_bytes = key.as_bytes();
+    let key_type: String = redis::cmd("TYPE")
+        .arg(key_bytes)
+        .query_async(connection)
+        .await
+        .map_err(|error| redis_error("读取 Redis 键类型失败", error))?;
+    let ttl: i64 = redis::cmd("TTL")
+        .arg(key_bytes)
+        .query_async(connection)
+        .await
+        .map_err(|error| redis_error("读取 Redis TTL 失败", error))?;
+    let encoding = redis::cmd("OBJECT")
+        .arg("ENCODING")
+        .arg(key_bytes)
+        .query_async::<String>(connection)
+        .await
+        .ok();
+    let memory_bytes = redis::cmd("MEMORY")
+        .arg("USAGE")
+        .arg(key_bytes)
+        .query_async::<Option<u64>>(connection)
+        .await
+        .ok()
+        .flatten();
+    let length = match key_type.as_str() {
+        "string" => redis::cmd("STRLEN")
+            .arg(key_bytes)
+            .query_async::<u64>(connection)
+            .await
+            .ok(),
+        "hash" => redis::cmd("HLEN")
+            .arg(key_bytes)
+            .query_async::<u64>(connection)
+            .await
+            .ok(),
+        "list" => redis::cmd("LLEN")
+            .arg(key_bytes)
+            .query_async::<u64>(connection)
+            .await
+            .ok(),
+        "set" => redis::cmd("SCARD")
+            .arg(key_bytes)
+            .query_async::<u64>(connection)
+            .await
+            .ok(),
+        "zset" => redis::cmd("ZCARD")
+            .arg(key_bytes)
+            .query_async::<u64>(connection)
+            .await
+            .ok(),
+        "stream" => redis::cmd("XLEN")
+            .arg(key_bytes)
+            .query_async::<u64>(connection)
+            .await
+            .ok(),
+        _ => None,
+    };
+
+    Ok(RedisKeyInfo {
+        key: key.to_string(),
+        key_type,
+        ttl,
+        encoding,
+        memory_bytes,
+        length,
+    })
+}
+
 pub async fn delete_key(connection: &mut MultiplexedConnection, key: &str) -> Result<u64, String> {
     redis::cmd("DEL")
         .arg(key.as_bytes())
@@ -988,9 +1088,93 @@ pub async fn run_command(
     })
 }
 
+pub async fn slowlog_get(
+    connection: &mut MultiplexedConnection,
+    count: usize,
+) -> Result<Vec<RedisSlowlogEntry>, String> {
+    let count = count.clamp(1, 10_000);
+    let value: redis::Value = redis::cmd("SLOWLOG")
+        .arg("GET")
+        .arg(count as u64)
+        .query_async(connection)
+        .await
+        .map_err(|error| redis_error("Redis 慢日志获取失败", error))?;
+    Ok(parse_slowlog_entries(&value))
+}
+
+fn slowlog_integer(value: &redis::Value) -> Option<i64> {
+    match value {
+        redis::Value::Int(number) => Some(*number),
+        redis::Value::BulkString(bytes) => {
+            std::str::from_utf8(bytes).ok()?.trim().parse().ok()
+        }
+        redis::Value::SimpleString(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn slowlog_text(value: &redis::Value) -> Option<String> {
+    match value {
+        redis::Value::BulkString(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        redis::Value::SimpleString(text) => Some(text.clone()),
+        redis::Value::Int(number) => Some(number.to_string()),
+        redis::Value::Double(number) => Some(number.to_string()),
+        redis::Value::Boolean(flag) => Some(if *flag { "1" } else { "0" }.to_string()),
+        _ => None,
+    }
+}
+
+fn slowlog_client_field(value: Option<&redis::Value>) -> Option<String> {
+    match value {
+        None | Some(redis::Value::Nil) => None,
+        Some(value) => slowlog_text(value).filter(|text| !text.is_empty()),
+    }
+}
+
+fn parse_slowlog_entry(value: &redis::Value) -> Option<RedisSlowlogEntry> {
+    let redis::Value::Array(fields) = value else {
+        return None;
+    };
+    if fields.len() < 4 {
+        return None;
+    }
+    let id = u64::try_from(slowlog_integer(&fields[0])?).ok()?;
+    let timestamp = slowlog_integer(&fields[1])?;
+    let duration_micros = u64::try_from(slowlog_integer(&fields[2])?).ok()?;
+    let redis::Value::Array(arguments) = &fields[3] else {
+        return None;
+    };
+    let command = arguments
+        .iter()
+        .map(|argument| slowlog_text(argument).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(RedisSlowlogEntry {
+        id,
+        timestamp,
+        duration_micros,
+        command,
+        client_addr: slowlog_client_field(fields.get(4)),
+        client_name: slowlog_client_field(fields.get(5)),
+    })
+}
+
+fn parse_slowlog_entries(value: &redis::Value) -> Vec<RedisSlowlogEntry> {
+    match value {
+        redis::Value::Array(entries) => entries
+            .iter()
+            .filter_map(parse_slowlog_entry)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{format_value, parse_cluster_enabled, parse_command, parse_keyspace};
+    use super::{
+        format_value, parse_cluster_enabled, parse_command, parse_keyspace, parse_slowlog_entries,
+        RedisSlowlogEntry,
+    };
 
     #[test]
     fn parses_quoted_command_arguments() {
@@ -1032,5 +1216,105 @@ mod tests {
             redis::Value::BulkString(b"two".to_vec()),
         ]);
         assert_eq!(format_value(&array), "1) one\n2) two");
+    }
+
+    fn slowlog_entry(
+        id: redis::Value,
+        timestamp: redis::Value,
+        duration: redis::Value,
+        command: redis::Value,
+        client_addr: Option<redis::Value>,
+        client_name: Option<redis::Value>,
+    ) -> redis::Value {
+        let mut fields = vec![id, timestamp, duration, command];
+        if let Some(value) = client_addr {
+            fields.push(value);
+        }
+        if let Some(value) = client_name {
+            fields.push(value);
+        }
+        redis::Value::Array(fields)
+    }
+
+    #[test]
+    fn parses_slowlog_entries() {
+        let entries = parse_slowlog_entries(&redis::Value::Array(vec![
+            slowlog_entry(
+                redis::Value::Int(7),
+                redis::Value::Int(1_765_000_000),
+                redis::Value::Int(1_234),
+                redis::Value::Array(vec![
+                    redis::Value::BulkString(b"SET".to_vec()),
+                    redis::Value::BulkString("用户:1".as_bytes().to_vec()),
+                    redis::Value::BulkString(b"value".to_vec()),
+                ]),
+                Some(redis::Value::BulkString(b"127.0.0.1:5000".to_vec())),
+                Some(redis::Value::BulkString(b"worker".to_vec())),
+            ),
+            slowlog_entry(
+                redis::Value::BulkString(b"3".to_vec()),
+                redis::Value::BulkString(b"1765000001".to_vec()),
+                redis::Value::BulkString(b"250".to_vec()),
+                redis::Value::Array(vec![
+                    redis::Value::BulkString(b"GET".to_vec()),
+                    redis::Value::BulkString(b"key".to_vec()),
+                ]),
+                None,
+                None,
+            ),
+        ]));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0],
+            RedisSlowlogEntry {
+                id: 7,
+                timestamp: 1_765_000_000,
+                duration_micros: 1_234,
+                command: "SET 用户:1 value".to_string(),
+                client_addr: Some("127.0.0.1:5000".to_string()),
+                client_name: Some("worker".to_string()),
+            }
+        );
+        assert_eq!(entries[1].id, 3);
+        assert_eq!(entries[1].duration_micros, 250);
+        assert_eq!(entries[1].command, "GET key");
+        assert_eq!(entries[1].client_addr, None);
+        assert_eq!(entries[1].client_name, None);
+    }
+
+    #[test]
+    fn parses_slowlog_nil_client_fields_and_skips_malformed_entries() {
+        let entries = parse_slowlog_entries(&redis::Value::Array(vec![
+            slowlog_entry(
+                redis::Value::Int(1),
+                redis::Value::Int(10),
+                redis::Value::Int(5),
+                redis::Value::Array(vec![redis::Value::BulkString(b"PING".to_vec())]),
+                Some(redis::Value::Nil),
+                Some(redis::Value::Nil),
+            ),
+            slowlog_entry(
+                redis::Value::Int(2),
+                redis::Value::Int(11),
+                redis::Value::Int(6),
+                redis::Value::Array(vec![redis::Value::BulkString(b"PING".to_vec())]),
+                None,
+                None,
+            ),
+            redis::Value::Array(vec![redis::Value::Int(3), redis::Value::Int(12)]),
+            redis::Value::Int(9),
+        ]));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].client_addr, None);
+        assert_eq!(entries[0].client_name, None);
+        assert_eq!(entries[1].client_addr, None);
+        assert_eq!(entries[1].client_name, None);
+    }
+
+    #[test]
+    fn parses_slowlog_empty_and_non_array_values() {
+        assert!(parse_slowlog_entries(&redis::Value::Array(vec![])).is_empty());
+        assert!(parse_slowlog_entries(&redis::Value::Nil).is_empty());
+        assert!(parse_slowlog_entries(&redis::Value::BulkString(b"oops".to_vec())).is_empty());
     }
 }
