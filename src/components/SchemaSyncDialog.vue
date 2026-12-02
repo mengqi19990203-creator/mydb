@@ -5,6 +5,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
+import { driverLabel } from "../lib/driver";
 import { useSyncScope } from "../lib/sync-scope";
 import type {
   ConnectionConfig,
@@ -508,7 +509,7 @@ onBeforeUnmount(() => {
                 :key="connection.id"
                 :value="connection.id"
               >
-                {{ connection.name }} · {{ connection.driver }}
+                {{ connection.name }} · {{ driverLabel(connection.driver, connection.flavor) }}
               </option>
             </select>
           </label>
@@ -704,6 +705,14 @@ onBeforeUnmount(() => {
             <span class="schema-sync-chip">
               {{ diff.sourceLabel }} → {{ diff.targetLabel }}
             </span>
+          </div>
+
+          <div
+            v-for="warning in diff.warnings"
+            :key="warning"
+            class="schema-sync-warning"
+          >
+            {{ warning }}
           </div>
 
           <div class="schema-sync-tables">

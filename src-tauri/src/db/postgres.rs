@@ -15,7 +15,7 @@ use sqlx::postgres::{
     PgArguments, PgConnectOptions, PgPoolOptions, PgRow, PgSslMode, PgValueFormat,
 };
 use sqlx::{Column, Connection, PgConnection, PgPool, Postgres, Row, TypeInfo, ValueRef};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 use tokio::sync::RwLock;
 
@@ -28,8 +28,72 @@ pub struct PostgresDriver {
     pool: PgPool,
     database: String,
     schema: RwLock<String>,
+    flavor: String,
     #[allow(dead_code)]
     tunnel: Option<SshTunnel>,
+}
+
+/// Built-in schemas of openGauss-derived kernels. They do not start with
+/// `pg_`, so the stock PostgreSQL filter would list them as user schemas.
+pub(crate) const OPENGAUSS_SYSTEM_SCHEMAS: &[&str] = &[
+    "blockchain",
+    "cstore",
+    "db4ai",
+    "dbe_perf",
+    "dbe_pldebugger",
+    "dbe_sql_util",
+    "dbe_utility",
+    "m_schema",
+    "pkg_service",
+    "snapshot",
+    "sqladvisor",
+];
+
+/// KingbaseES replaces `pg_catalog` with `sys_catalog` and installs a set of
+/// Oracle-compatible dictionary schemas that do not start with `pg_`.
+pub(crate) const KINGBASE_SYSTEM_SCHEMAS: &[&str] = &[
+    "anon",
+    "dbms_job",
+    "dbms_scheduler",
+    "dbms_sql",
+    "kdb_schedule",
+    "perf",
+    "rdsadmin",
+    "src_restrict",
+    "sys",
+    "sys_catalog",
+    "sys_hm",
+    "sysaudit",
+    "sysmac",
+    "wmsys",
+    "xlog_record_read",
+];
+
+/// openGauss and the engines derived from its kernel share these schemas.
+pub(crate) fn is_opengauss_family(flavor: &str) -> bool {
+    matches!(
+        flavor,
+        "opengauss" | "gaussdb" | "vastbase" | "mogdb" | "panweidb" | "gbase8c"
+    )
+}
+
+/// Vendor schemas hidden from lists and search for a PostgreSQL-protocol
+/// kernel. Empty for stock PostgreSQL and kernels without extra catalogs.
+pub(crate) fn vendor_system_schemas(flavor: &str) -> &'static [&'static str] {
+    if flavor == "kingbase" {
+        KINGBASE_SYSTEM_SCHEMAS
+    } else if is_opengauss_family(flavor) {
+        OPENGAUSS_SYSTEM_SCHEMAS
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn is_system_schema(flavor: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("pg_")
+        || lower == "information_schema"
+        || vendor_system_schemas(flavor).contains(&lower.as_str())
 }
 
 impl PostgresDriver {
@@ -67,14 +131,16 @@ impl PostgresDriver {
             return Err(format!("客户端私钥文件不存在: {client_key}"));
         }
         let database = if config.database.trim().is_empty() {
-            "postgres"
+            crate::flavor::default_database("postgres", &config.flavor).unwrap_or("postgres")
         } else {
             config.database.trim()
         };
 
+        let default_port =
+            crate::flavor::default_port(&config.driver, &config.flavor).unwrap_or(5432);
         let mut options = PgConnectOptions::new()
             .host(host)
-            .port(if port == 0 { 5432 } else { port })
+            .port(if port == 0 { default_port } else { port })
             .username(&config.username)
             .password(password.unwrap_or_default())
             .database(database)
@@ -93,12 +159,25 @@ impl PostgresDriver {
             .max_connections(5)
             .connect_with(options)
             .await
-            .map_err(|error| format!("连接 PostgreSQL 失败: {error}"))?;
+            .map_err(|error| {
+                let mut message = format!("连接 PostgreSQL 失败: {error}");
+                // Several domestic PostgreSQL-compatible kernels default to a
+                // SHA-256 challenge that rust-postgres cannot answer; point at
+                // the server-side switch instead of a bare protocol error.
+                let lower = error.to_string().to_ascii_lowercase();
+                if !config.flavor.is_empty() && lower.contains("unsupported authentication") {
+                    message.push_str(
+                        "；该内核可能使用 sha256 认证，当前驱动支持 md5 / SCRAM-SHA-256，请调整服务端 pg_hba.conf 后重试",
+                    );
+                }
+                message
+            })?;
 
         Ok(Self {
             pool,
             database: database.to_string(),
             schema: RwLock::new("public".to_string()),
+            flavor: config.flavor.clone(),
             tunnel,
         })
     }
@@ -119,7 +198,7 @@ async fn execute_on_connection(
         return Err("SQL 不能为空".to_string());
     }
 
-    if is_read_query(sql) {
+    if is_read_query("postgres", sql) {
         let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .fetch_all(&mut *connection)
             .await
@@ -244,7 +323,10 @@ impl DatabaseDriver for PostgresDriver {
         .fetch_all(&self.pool)
         .await
         .map_err(|error| format!("读取模式列表失败: {error}"))?;
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .filter(|name| !is_system_schema(&self.flavor, name))
+            .collect())
     }
 
     async fn switch_schema(&self, schema: &str) -> Result<(), String> {
@@ -306,7 +388,9 @@ impl DatabaseDriver for PostgresDriver {
             });
         }
 
-        if let Ok(routines) = sqlx::query(
+        // `prokind` arrived in PostgreSQL 11; older compatible kernels only
+        // know functions, so retry without it and label everything a function.
+        let routines = match sqlx::query(
             "SELECT DISTINCT p.proname, p.prokind::text AS prokind \
              FROM pg_proc p \
              JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -317,6 +401,20 @@ impl DatabaseDriver for PostgresDriver {
         .fetch_all(&self.pool)
         .await
         {
+            Ok(rows) => Some(rows),
+            Err(_) => sqlx::query(
+                "SELECT DISTINCT p.proname, 'f' AS prokind \
+                 FROM pg_proc p \
+                 JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = $1 \
+                 ORDER BY p.proname",
+            )
+            .bind(&schema)
+            .fetch_all(&self.pool)
+            .await
+            .ok(),
+        };
+        if let Some(routines) = routines {
             objects.extend(routines.into_iter().map(|row| {
                 let name: String = row.try_get(0).unwrap_or_default();
                 let prokind: String = row.try_get(1).unwrap_or_default();
@@ -421,15 +519,8 @@ impl DatabaseDriver for PostgresDriver {
 
     async fn list_columns(&self, table: &str) -> Result<Vec<ColumnInfo>, String> {
         let schema = self.current_schema().await;
-        let rows = sqlx::query(
-            "SELECT a.attname, \
-                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
-                    NOT a.attnotnull AS nullable, \
-                    pg_get_expr(d.adbin, d.adrelid) AS default_value, \
-                    col_description(a.attrelid, a.attnum) AS comment, \
-                    (a.attidentity IN ('a', 'd') \
-                     OR COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%') \
-                      AS auto_increment \
+        let sql = format!(
+            "SELECT {} \
              FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -438,12 +529,36 @@ impl DatabaseDriver for PostgresDriver {
                AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
                AND a.attnum > 0 AND NOT a.attisdropped \
              ORDER BY a.attnum",
-        )
-        .bind(&schema)
-        .bind(table)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| format!("读取字段信息失败: {error}"))?;
+            pg_column_fields(true)
+        );
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&schema)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                let fallback = format!(
+                    "SELECT {} \
+                     FROM pg_attribute a \
+                     JOIN pg_class c ON c.oid = a.attrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                     WHERE n.nspname = $1 AND c.relname = $2 \
+                       AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+                       AND a.attnum > 0 AND NOT a.attisdropped \
+                     ORDER BY a.attnum",
+                    pg_column_fields(false)
+                );
+                sqlx::query(sqlx::AssertSqlSafe(fallback))
+                    .bind(&schema)
+                    .bind(table)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|error| format!("读取字段信息失败: {error}"))?
+            }
+        };
 
         let primary_keys = pg_primary_key_columns(&self.pool, &schema, table).await?;
 
@@ -470,34 +585,53 @@ impl DatabaseDriver for PostgresDriver {
 
     async fn scope_columns(&self) -> Result<Vec<ScopeTableColumns>, String> {
         let schema = self.current_schema().await;
-        let rows = sqlx::query(
-            "SELECT c.relname, c.relkind::text AS relkind, a.attname, \
-                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
-                    NOT a.attnotnull AS nullable, \
-                    pg_get_expr(d.adbin, d.adrelid) AS default_value, \
-                    (a.attidentity IN ('a', 'd') \
-                     OR COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%') \
-                      AS auto_increment, \
-                    COALESCE(pk.is_pk, false) AS primary_key \
+        // A correlated EXISTS keeps this working on kernels without LATERAL.
+        let sql = format!(
+            "SELECT c.relname, c.relkind::text AS relkind, {}, \
+                    EXISTS ( \
+                        SELECT 1 FROM pg_index i \
+                        WHERE i.indrelid = c.oid AND i.indisprimary \
+                          AND a.attnum = ANY(i.indkey) \
+                    ) AS primary_key \
              FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              JOIN pg_attribute a ON a.attrelid = c.oid \
                AND a.attnum > 0 AND NOT a.attisdropped \
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-             LEFT JOIN LATERAL ( \
-                 SELECT true AS is_pk \
-                 FROM pg_index i \
-                 WHERE i.indrelid = c.oid AND i.indisprimary \
-                   AND a.attnum = ANY(i.indkey) \
-                 LIMIT 1 \
-             ) pk ON true \
              WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
              ORDER BY c.relname, a.attnum",
-        )
-        .bind(&schema)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| format!("读取补全元数据失败: {error}"))?;
+            pg_column_fields(true)
+        );
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&schema)
+            .fetch_all(&self.pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                let fallback = format!(
+                    "SELECT c.relname, c.relkind::text AS relkind, {}, \
+                            EXISTS ( \
+                                SELECT 1 FROM pg_index i \
+                                WHERE i.indrelid = c.oid AND i.indisprimary \
+                                  AND a.attnum = ANY(i.indkey) \
+                            ) AS primary_key \
+                     FROM pg_class c \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_attribute a ON a.attrelid = c.oid \
+                       AND a.attnum > 0 AND NOT a.attisdropped \
+                     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+                     ORDER BY c.relname, a.attnum",
+                    pg_column_fields(false)
+                );
+                sqlx::query(sqlx::AssertSqlSafe(fallback))
+                    .bind(&schema)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|error| format!("读取补全元数据失败: {error}"))?
+            }
+        };
 
         let mut grouped: BTreeMap<String, (String, Vec<ColumnInfo>)> = BTreeMap::new();
         for row in rows {
@@ -513,9 +647,12 @@ impl DatabaseDriver for PostgresDriver {
                 data_type: row.try_get(3).unwrap_or_default(),
                 nullable: row.try_get(4).unwrap_or(true),
                 default_value: row.try_get(5).ok().flatten(),
-                auto_increment: row.try_get(6).unwrap_or(false),
-                primary_key: row.try_get(7).unwrap_or(false),
-                comment: None,
+                // pg_column_fields() order: attname, data_type, nullable,
+                // default_value, comment, auto_increment; primary_key is the
+                // correlated EXISTS appended after it.
+                auto_increment: row.try_get(7).unwrap_or(false),
+                primary_key: row.try_get(8).unwrap_or(false),
+                comment: row.try_get(6).ok().flatten(),
             };
             grouped
                 .entry(table_name)
@@ -1030,7 +1167,7 @@ impl DatabaseDriver for PostgresDriver {
 
     async fn dump_insert_plan(&self, table: &str) -> Result<(Vec<String>, String), String> {
         let schema = self.current_schema().await;
-        let rows = sqlx::query(
+        let rows = match sqlx::query(
             "SELECT column_name, is_generated, identity_generation \
              FROM information_schema.columns \
              WHERE table_schema = $1 AND table_name = $2",
@@ -1039,7 +1176,20 @@ impl DatabaseDriver for PostgresDriver {
         .bind(table)
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| format!("读取字段生成信息失败: {error}"))?;
+        {
+            Ok(rows) => rows,
+            // PG11, openGauss and GaussDB lack `is_generated`; generated
+            // columns did not exist there, so plain columns are safe to list.
+            Err(_) => sqlx::query(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = $2",
+            )
+            .bind(&schema)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| format!("读取字段信息失败: {error}"))?,
+        };
         let mut generated = HashSet::new();
         let mut identity_always = false;
         for row in rows {
@@ -1152,7 +1302,10 @@ impl DatabaseDriver for PostgresDriver {
             "view" => "VIEW",
             "matview" => "MATERIALIZED VIEW",
             "sequence" => "SEQUENCE",
-            "function" | "procedure" => "ROUTINE",
+            // `DROP ROUTINE` is PostgreSQL 11+; the specific keyword works
+            // on every supported kernel.
+            "function" => "FUNCTION",
+            "procedure" => "PROCEDURE",
             _ => return Err(format!("PostgreSQL 不支持删除该对象类型: {kind}")),
         };
         Ok(format!(
@@ -1405,7 +1558,7 @@ impl DatabaseDriver for PostgresDriver {
             "table" | "view" | "matview" => Ok(self.table_structure(name).await?.ddl),
             "function" | "procedure" => {
                 let prokind = if kind == "function" { "f" } else { "p" };
-                let ddl: Option<String> = sqlx::query_scalar(
+                let ddl: Option<String> = match sqlx::query_scalar(
                     "SELECT pg_get_functiondef(p.oid) \
                      FROM pg_proc p \
                      JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -1418,7 +1571,21 @@ impl DatabaseDriver for PostgresDriver {
                 .bind(prokind)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|error| format!("读取 DDL 失败: {error}"))?;
+                {
+                    Ok(ddl) => ddl,
+                    Err(_) => sqlx::query_scalar(
+                        "SELECT pg_get_functiondef(p.oid) \
+                         FROM pg_proc p \
+                         JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         WHERE n.nspname = $1 AND p.proname = $2 \
+                         ORDER BY p.oid LIMIT 1",
+                    )
+                    .bind(&schema)
+                    .bind(name)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|error| format!("读取 DDL 失败: {error}"))?,
+                };
 
                 ddl.ok_or_else(|| format!("没有可用的 DDL: {name}"))
             }
@@ -1456,7 +1623,7 @@ impl DatabaseDriver for PostgresDriver {
                 ddl.ok_or_else(|| format!("没有可用的 DDL: {name}"))
             }
             "sequence" => {
-                let ddl: Option<String> = sqlx::query_scalar(
+                let ddl: Option<String> = match sqlx::query_scalar(
                     "SELECT format(\
                        'CREATE SEQUENCE %I.%I INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s%s;', \
                        n.nspname, c.relname, s.seqincrement, s.seqmin, s.seqmax, \
@@ -1471,7 +1638,23 @@ impl DatabaseDriver for PostgresDriver {
                 .bind(name)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|error| format!("读取 DDL 失败: {error}"))?;
+                {
+                    Ok(ddl) => ddl,
+                    // pg_sequence arrived in PostgreSQL 10; older compatible
+                    // kernels still have the sequence relation, just not the
+                    // catalog view, so fall back to a parameter-less DDL.
+                    Err(_) => sqlx::query_scalar(
+                        "SELECT format('CREATE SEQUENCE %I.%I;', n.nspname, c.relname) \
+                         FROM pg_class c \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'S'",
+                    )
+                    .bind(&schema)
+                    .bind(name)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|error| format!("读取 DDL 失败: {error}"))?,
+                };
 
                 ddl.ok_or_else(|| format!("没有可用的 DDL: {name}"))
             }
@@ -1489,7 +1672,7 @@ impl DatabaseDriver for PostgresDriver {
         }
         let schema = self.current_schema().await;
         let prokind = if kind == "function" { "f" } else { "p" };
-        let rows = sqlx::query(
+        let rows = match sqlx::query(
             "SELECT p.oid::text, \
                     COALESCE(pg_get_function_arguments(p.oid), ''), \
                     COALESCE(pg_get_function_result(p.oid), '') \
@@ -1503,7 +1686,23 @@ impl DatabaseDriver for PostgresDriver {
         .bind(prokind)
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| format!("读取重载签名失败: {error}"))?;
+        {
+            Ok(rows) => rows,
+            Err(_) => sqlx::query(
+                "SELECT p.oid::text, \
+                        COALESCE(pg_get_function_arguments(p.oid), ''), \
+                        COALESCE(pg_get_function_result(p.oid), '') \
+                 FROM pg_proc p \
+                 JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = $1 AND p.proname = $2 \
+                 ORDER BY p.oid",
+            )
+            .bind(&schema)
+            .bind(name)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| format!("读取重载签名失败: {error}"))?,
+        };
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -1602,13 +1801,7 @@ impl DatabaseDriver for PostgresDriver {
         if name.is_empty() {
             return Err("模式名称不能为空".to_string());
         }
-        let lower = name.to_ascii_lowercase();
-        if lower == "pg_catalog"
-            || lower == "information_schema"
-            || lower == "pg_toast"
-            || lower.starts_with("pg_temp_")
-            || lower.starts_with("pg_toast_temp_")
-        {
+        if is_system_schema(&self.flavor, name) {
             return Err("不能删除系统模式".to_string());
         }
         if self.current_schema().await == name && name != "public" {
@@ -1662,10 +1855,24 @@ impl DatabaseDriver for PostgresDriver {
 
         let copy_sql =
             format!("INSERT INTO {target} OVERRIDING SYSTEM VALUE SELECT * FROM {source}");
-        if let Err(error) = sqlx::raw_sql(sqlx::AssertSqlSafe(copy_sql))
+        let first = sqlx::raw_sql(sqlx::AssertSqlSafe(copy_sql))
             .execute(&self.pool)
-            .await
-        {
+            .await;
+        let outcome = match first {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                // `OVERRIDING SYSTEM VALUE` is PostgreSQL 10+; older kernels
+                // (openGauss, GaussDB, KingbaseES V8R2) reject the syntax and
+                // cannot have identity columns, so a plain INSERT is enough.
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {target} SELECT * FROM {source}"
+                )))
+                .execute(&self.pool)
+                .await
+                .map(|_| ())
+            }
+        };
+        if let Err(error) = outcome {
             let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {target}")))
                 .execute(&self.pool)
                 .await;
@@ -1766,7 +1973,10 @@ impl DatabaseDriver for PostgresDriver {
             "matview" => "MATERIALIZED VIEW",
             "sequence" => "SEQUENCE",
             "index" => "INDEX",
-            "function" | "procedure" => "ROUTINE",
+            // `DROP ROUTINE` is PostgreSQL 11+; the specific keyword works
+            // on every supported kernel.
+            "function" => "FUNCTION",
+            "procedure" => "PROCEDURE",
             _ => return Err("PostgreSQL 不支持删除该对象类型".to_string()),
         };
         let sql = format!("DROP {keyword} {}", qualified_identifier(&schema, name));
@@ -1797,6 +2007,26 @@ fn cast_for(columns: &[ColumnInfo], name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Column list shared by `list_columns` and `scope_columns`. PostgreSQL 10+
+/// has `attidentity`; older compatible kernels (openGauss descends from 9.2)
+/// only expose serial / nextval defaults, so the caller retries without it.
+fn pg_column_fields(with_identity: bool) -> String {
+    let auto_increment = if with_identity {
+        "(a.attidentity IN ('a', 'd') \
+         OR COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%')"
+    } else {
+        "COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%'"
+    };
+    format!(
+        "a.attname, \
+         pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
+         NOT a.attnotnull AS nullable, \
+         pg_get_expr(d.adbin, d.adrelid) AS default_value, \
+         col_description(a.attrelid, a.attnum) AS comment, \
+         {auto_increment} AS auto_increment"
+    )
+}
+
 async fn pg_primary_key_columns(
     pool: &PgPool,
     schema: &str,
@@ -1819,17 +2049,51 @@ async fn pg_primary_key_columns(
     Ok(rows.into_iter().collect())
 }
 
+/// Parse `int2vector` (`"1 2"`) and `smallint[]` (`"{1,2}"`) text forms.
+fn pg_attnums(value: &str) -> Vec<i16> {
+    value
+        .trim_matches(|character| character == '{' || character == '}')
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter_map(|part| part.parse().ok())
+        .collect()
+}
+
+/// Column names keyed by attribute number for one relation. Used instead of
+/// `unnest(...) WITH ORDINALITY` so indexes and foreign keys also read on
+/// kernels without LATERAL (openGauss descends from PostgreSQL 9.2).
+async fn pg_attribute_names(
+    pool: &PgPool,
+    relation: i64,
+) -> Result<HashMap<i16, String>, String> {
+    let rows = sqlx::query(
+        "SELECT a.attnum, a.attname \
+         FROM pg_attribute a \
+         WHERE a.attrelid = $1 \
+           AND a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .bind(Oid(relation as u32))
+    .fetch_all(pool)
+    .await
+    .map_err(|error| format!("读取字段名称失败: {error}"))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let attnum = row.try_get::<i16, _>(0).ok()?;
+            let name = row.try_get::<String, _>(1).ok()?;
+            Some((attnum, name))
+        })
+        .collect())
+}
+
 async fn pg_indexes(pool: &PgPool, schema: &str, table: &str) -> Result<Vec<IndexInfo>, String> {
     let rows = sqlx::query(
-        "SELECT i.relname, ix.indisunique, ix.indisprimary, a.attname, u.ord \
+        "SELECT i.relname, ix.indisunique, ix.indisprimary, c.oid::bigint, ix.indkey::text \
          FROM pg_index ix \
          JOIN pg_class i ON i.oid = ix.indexrelid \
          JOIN pg_class c ON c.oid = ix.indrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
-         CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS u(attnum, ord) \
-         LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = u.attnum \
          WHERE n.nspname = $1 AND c.relname = $2 \
-         ORDER BY i.relname, u.ord",
+         ORDER BY i.relname",
     )
     .bind(schema)
     .bind(table)
@@ -1837,12 +2101,20 @@ async fn pg_indexes(pool: &PgPool, schema: &str, table: &str) -> Result<Vec<Inde
     .await
     .map_err(|error| format!("读取索引失败: {error}"))?;
 
+    let relation = rows
+        .first()
+        .and_then(|row| row.try_get::<i64, _>(3).ok());
+    let attributes = match relation {
+        Some(relation) => pg_attribute_names(pool, relation).await?,
+        None => HashMap::new(),
+    };
+
     let mut indexes: BTreeMap<String, IndexInfo> = BTreeMap::new();
     for row in rows {
         let name: String = row.try_get(0).unwrap_or_default();
         let unique: bool = row.try_get(1).unwrap_or(false);
         let primary: bool = row.try_get(2).unwrap_or(false);
-        let column: Option<String> = row.try_get(3).ok().flatten();
+        let keys: String = row.try_get(4).unwrap_or_default();
 
         let entry = indexes.entry(name.clone()).or_insert_with(|| IndexInfo {
             name,
@@ -1850,8 +2122,10 @@ async fn pg_indexes(pool: &PgPool, schema: &str, table: &str) -> Result<Vec<Inde
             unique,
             primary,
         });
-        if let Some(column) = column {
-            entry.columns.push(column);
+        for attnum in pg_attnums(&keys) {
+            if let Some(column) = attributes.get(&attnum) {
+                entry.columns.push(column.clone());
+            }
         }
     }
 
@@ -1864,19 +2138,16 @@ async fn pg_foreign_keys(
     table: &str,
 ) -> Result<Vec<ForeignKeyInfo>, String> {
     let rows = sqlx::query(
-        "SELECT con.conname, a.attname, rc.relname, ra.attname, \
+        "SELECT con.conname, rc.relname, c.oid::bigint, rc.oid::bigint, \
+                con.conkey::text, con.confkey::text, \
                 con.confupdtype::text AS on_update, \
-                con.confdeltype::text AS on_delete, u.ord \
+                con.confdeltype::text AS on_delete \
          FROM pg_constraint con \
          JOIN pg_class c ON c.oid = con.conrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_class rc ON rc.oid = con.confrelid \
-         CROSS JOIN LATERAL unnest(con.conkey, con.confkey) \
-              WITH ORDINALITY AS u(attnum, refattnum, ord) \
-         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum \
-         JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = u.refattnum \
          WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2 \
-         ORDER BY con.conname, u.ord",
+         ORDER BY con.conname",
     )
     .bind(schema)
     .bind(table)
@@ -1884,14 +2155,30 @@ async fn pg_foreign_keys(
     .await
     .map_err(|error| format!("读取外键失败: {error}"))?;
 
+    let mut relations: HashMap<i64, HashMap<i16, String>> = HashMap::new();
+    for row in &rows {
+        for index in [2, 3] {
+            let relation: i64 = row.try_get(index).unwrap_or_default();
+            if !relations.contains_key(&relation) {
+                let names = pg_attribute_names(pool, relation).await?;
+                relations.insert(relation, names);
+            }
+        }
+    }
+
     let mut foreign_keys: BTreeMap<String, ForeignKeyInfo> = BTreeMap::new();
     for row in rows {
         let name: String = row.try_get(0).unwrap_or_default();
-        let column: String = row.try_get(1).unwrap_or_default();
-        let referenced_table: String = row.try_get(2).unwrap_or_default();
-        let referenced_column: String = row.try_get(3).unwrap_or_default();
-        let on_update: String = row.try_get(4).unwrap_or_default();
-        let on_delete: String = row.try_get(5).unwrap_or_default();
+        let referenced_table: String = row.try_get(1).unwrap_or_default();
+        let relation: i64 = row.try_get(2).unwrap_or_default();
+        let referenced_relation: i64 = row.try_get(3).unwrap_or_default();
+        let keys: String = row.try_get(4).unwrap_or_default();
+        let referenced_keys: String = row.try_get(5).unwrap_or_default();
+        let on_update: String = row.try_get(6).unwrap_or_default();
+        let on_delete: String = row.try_get(7).unwrap_or_default();
+        let empty = HashMap::new();
+        let attributes = relations.get(&relation).unwrap_or(&empty);
+        let referenced_attributes = relations.get(&referenced_relation).unwrap_or(&empty);
 
         let entry = foreign_keys
             .entry(name.clone())
@@ -1903,8 +2190,16 @@ async fn pg_foreign_keys(
                 on_delete: foreign_key_action(&on_delete),
                 on_update: foreign_key_action(&on_update),
             });
-        entry.columns.push(column);
-        entry.referenced_columns.push(referenced_column);
+        for (attnum, referenced_attnum) in
+            pg_attnums(&keys).into_iter().zip(pg_attnums(&referenced_keys))
+        {
+            if let Some(column) = attributes.get(&attnum) {
+                entry.columns.push(column.clone());
+            }
+            if let Some(column) = referenced_attributes.get(&referenced_attnum) {
+                entry.referenced_columns.push(column.clone());
+            }
+        }
     }
 
     Ok(foreign_keys.into_values().collect())
@@ -2124,7 +2419,31 @@ fn array_to_json(row: &PgRow, index: usize, type_name: &str) -> Value {
                 .collect(),
         );
     }
+    if let Some(values) = try_opt::<Vec<Option<i16>>>(row, index) {
+        return Value::Array(
+            values
+                .into_iter()
+                .map(|value| value.map(Value::from).unwrap_or(Value::Null))
+                .collect(),
+        );
+    }
+    if let Some(values) = try_opt::<Vec<Option<i32>>>(row, index) {
+        return Value::Array(
+            values
+                .into_iter()
+                .map(|value| value.map(Value::from).unwrap_or(Value::Null))
+                .collect(),
+        );
+    }
     if let Some(values) = try_opt::<Vec<Option<i64>>>(row, index) {
+        return Value::Array(
+            values
+                .into_iter()
+                .map(|value| value.map(Value::from).unwrap_or(Value::Null))
+                .collect(),
+        );
+    }
+    if let Some(values) = try_opt::<Vec<Option<f32>>>(row, index) {
         return Value::Array(
             values
                 .into_iter()
@@ -2182,11 +2501,25 @@ fn value_to_json(row: &PgRow, index: usize) -> Value {
         "BOOL" | "BOOLEAN" => try_opt::<bool>(row, index)
             .map(Value::from)
             .unwrap_or(Value::Null),
-        "INT2" | "INT4" | "INT8" | "OID" => try_opt::<i64>(row, index)
+        // sqlx matches PostgreSQL types exactly, so each integer width needs
+        // its own Rust type; i64 alone misses INT2 / INT4.
+        "INT2" => try_opt::<i16>(row, index)
             .map(Value::from)
-            .or_else(|| try_opt::<Oid>(row, index).map(|value| Value::from(i64::from(value.0))))
             .unwrap_or(Value::Null),
-        "FLOAT4" | "FLOAT8" => try_opt::<f64>(row, index)
+        "INT4" => try_opt::<i32>(row, index)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "INT8" => try_opt::<i64>(row, index)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "OID" => try_opt::<Oid>(row, index)
+            .map(|value| Value::from(i64::from(value.0)))
+            .or_else(|| try_opt::<i64>(row, index).map(Value::from))
+            .unwrap_or(Value::Null),
+        "FLOAT4" => try_opt::<f32>(row, index)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "FLOAT8" => try_opt::<f64>(row, index)
             .map(Value::from)
             .unwrap_or(Value::Null),
         "NUMERIC" => try_opt::<BigDecimal>(row, index)
@@ -2281,6 +2614,27 @@ mod tests {
             qualified_identifier("my schema", "t"),
             "\"my schema\".\"t\""
         );
+    }
+
+    #[test]
+    fn vendor_system_schemas_depend_on_the_flavor() {
+        // KingbaseES stores its catalogs in `sys_catalog` and adds Oracle-style
+        // dictionary schemas; the generic filter never sees `pg_` names.
+        assert!(is_system_schema("kingbase", "sys_catalog"));
+        assert!(is_system_schema("kingbase", "SYS"));
+        assert!(is_system_schema("kingbase", "sysaudit"));
+        assert!(!is_system_schema("kingbase", "public"));
+        assert!(!is_system_schema("kingbase", "business"));
+
+        // The same names stay visible on stock PostgreSQL.
+        assert!(!is_system_schema("", "sys_catalog"));
+        assert!(!is_system_schema("", "sys"));
+
+        // openGauss-family schemas remain filtered, and KingbaseES does not
+        // hide the openGauss list it never has.
+        assert!(is_system_schema("opengauss", "dbe_perf"));
+        assert!(!is_system_schema("opengauss", "sys_catalog"));
+        assert!(vendor_system_schemas("ivorysql").is_empty());
     }
 
     /// Live regression against a real PostgreSQL server. Set
@@ -2466,6 +2820,8 @@ mod tests {
             .read_rows("network", 10, 0, None, None, None)
             .await
             .expect("network rows");
+        // INT4 must decode as i32; sqlx matches PostgreSQL OIDs exactly.
+        assert_eq!(network.rows[0][0], json!(1));
         assert_eq!(network.rows[0][1], json!("192.168.1.1"));
         assert_eq!(network.rows[0][2], json!("01:00:00"));
 

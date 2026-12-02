@@ -1,4 +1,15 @@
-Database brand icons are from Devicon (https://github.com/devicons/devicon), MIT License.
+Database brand icons in this directory are used only to identify the database
+type in the connection list. Sources:
+
+- mysql.svg, postgresql.svg, redis.svg, sqlite.svg, mongodb.svg, mariadb.svg:
+  Devicon (https://github.com/devicons/devicon), MIT License.
+- tidb.svg: Simple Icons (https://simpleicons.org), CC0 1.0 Universal.
+- oceanbase.svg: an original mydb drawing that uses the OceanBase brand color.
+- kingbase.png, panweidb.png, gbase.png, vastbase.png, highgo.png, mogdb.png,
+  ivorysql.png, opengauss.png, gaussdb.png, polardb.png, polardbx.png,
+  tdsql.png, greatsql.png, goldendb.png, antdb.png: vendor marks taken from the
+  vendors' official websites, then cropped, resized, and in some cases
+  recolored for display at small sizes.
 
 The MIT License (MIT)
 
@@ -22,6 +33,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-MySQL, PostgreSQL, Redis and SQLite logos and wordmarks are trademarks of
-their respective owners. They are used here only to identify the database
-type in the connection list.
+MySQL, MariaDB, PostgreSQL, Redis, SQLite, MongoDB, TiDB, OceanBase, KingbaseES,
+PanWeiDB, GBase, Vastbase, HighGo, MogDB, IvorySQL, openGauss, GaussDB,
+PolarDB, PolarDB-X, TDSQL, GreatSQL, GoldenDB and AntDB logos and wordmarks are
+trademarks of their respective owners. They are used here only to identify the
+database type in the connection list.

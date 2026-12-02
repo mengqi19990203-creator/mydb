@@ -134,7 +134,7 @@ pub async fn preview_sql_file(
         return Err("Redis 不支持执行 SQL 文件".to_string());
     }
     let (text, bytes) = read_script(&path)?;
-    let statements = split_sql_script(&text)?;
+    let statements = split_sql_script(&text, &config.driver)?;
     if statements.is_empty() {
         return Err("SQL 文件没有可执行语句".to_string());
     }
@@ -335,7 +335,7 @@ pub async fn execute_sql_file(
         return Err("Redis 不支持执行 SQL 文件".to_string());
     }
     let (text, _) = read_script(&path)?;
-    let statements = split_sql_script(&text)?;
+    let statements = split_sql_script(&text, &config.driver)?;
     if statements.is_empty() {
         return Err("SQL 文件没有可执行语句".to_string());
     }
@@ -453,6 +453,7 @@ mod tests {
         let mut session = session_for(file_path).await;
         let statements = split_sql_script(
             "INSERT INTO items (id, name) VALUES (1, 'a');\nINSERT INTO missing VALUES (1);\nINSERT INTO items (id, name) VALUES (2, 'b');",
+            "sqlite",
         )
         .expect("split");
         let cancel = AtomicBool::new(false);
@@ -484,6 +485,7 @@ mod tests {
 
         let statements = split_sql_script(
             "INSERT INTO items (id, name) VALUES (3, 'c'); INSERT INTO items (id, name) VALUES (4, 'd');",
+            "sqlite",
         )
         .expect("split");
         let summary = run_script_with_session(
@@ -526,7 +528,7 @@ mod tests {
             .expect("create table");
         let mut session = session_for(file_path).await;
         let statements =
-            split_sql_script("BEGIN; INSERT INTO items (id, name) VALUES (1, 'a'); COMMIT;")
+            split_sql_script("BEGIN; INSERT INTO items (id, name) VALUES (1, 'a'); COMMIT;", "sqlite")
                 .expect("split");
         let cancel = AtomicBool::new(false);
         let summary = run_script_with_session(
@@ -556,7 +558,8 @@ mod tests {
 
     #[test]
     fn detects_read_only_violations() {
-        let statements = split_sql_script("SELECT 1; DELETE FROM items; SELECT 2;").expect("split");
+        let statements =
+            split_sql_script("SELECT 1; DELETE FROM items; SELECT 2;", "sqlite").expect("split");
         let violations =
             summarize_guard_error(&statements, "sqlite").expect_err("must reject writes");
         assert_eq!(violations.len(), 1);

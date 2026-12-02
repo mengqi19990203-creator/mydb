@@ -22,6 +22,8 @@ pub struct MySqlDriver {
     /// Current database for metadata and unqualified user SQL. Switching it
     /// does not reopen the connection.
     database: RwLock<String>,
+    /// `oceanbase` when the connection targets OceanBase (MySQL mode).
+    flavor: String,
     #[allow(dead_code)]
     tunnel: Option<SshTunnel>,
 }
@@ -67,9 +69,10 @@ impl MySqlDriver {
             config.database.trim().to_string()
         };
 
+        let default_port = crate::flavor::default_port(&config.driver, &config.flavor).unwrap_or(3306);
         let mut options = MySqlConnectOptions::new()
             .host(host)
-            .port(if port == 0 { 3306 } else { port })
+            .port(if port == 0 { default_port } else { port })
             .username(&config.username)
             .password(password.unwrap_or_default())
             .ssl_mode(ssl_mode)
@@ -92,12 +95,95 @@ impl MySqlDriver {
         Ok(Self {
             pool,
             database: RwLock::new(database),
+            flavor: config.flavor.clone(),
             tunnel,
         })
     }
 
     async fn current_database(&self) -> String {
         self.database.read().await.clone()
+    }
+
+    /// Vendor-internal schemas that are not user data and should not show up
+    /// in database pickers or global object metadata: OceanBase tenant schemas
+    /// and TiDB monitoring / inspection schemas.
+    fn vendor_schema(&self, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        match self.flavor.as_str() {
+            "oceanbase" => matches!(lower.as_str(), "oceanbase" | "__recyclebin"),
+            "tidb" => matches!(lower.as_str(), "metrics_schema" | "inspection_schema"),
+            _ => false,
+        }
+    }
+
+    fn hidden_schema(&self, name: &str) -> bool {
+        self.vendor_schema(name)
+    }
+
+    /// Schemas that must never be created or dropped from the app. Vendor
+    /// schemas are protected on top of the MySQL set.
+    fn protected_schema(&self, name: &str) -> bool {
+        self.vendor_schema(name)
+            || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "information_schema" | "mysql" | "performance_schema" | "sys"
+            )
+    }
+
+    /// On a failed dump query, probe each column expression once so the error
+    /// can name the column instead of only the server function error.
+    pub(crate) async fn identify_dump_failure(
+        &self,
+        table: &str,
+        columns: &[String],
+        oceanbase: bool,
+    ) -> Option<(String, String)> {
+        let database = self.current_database().await;
+        let metadata = self.list_columns(table).await.ok()?;
+        for name in columns {
+            let expression = metadata
+                .iter()
+                .find(|column| &column.name == name)
+                .map(|column| mysql_dump_expression(column, oceanbase).0)
+                .unwrap_or_else(|| quote_identifier(name));
+            let sql = format!(
+                "SELECT {expression} FROM {} LIMIT 1",
+                qualified_identifier(&database, table)
+            );
+            if let Err(error) = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .fetch_optional(&self.pool)
+                .await
+            {
+                return Some((name.clone(), error.to_string()));
+            }
+        }
+        None
+    }
+
+    async fn fetch_cell_hex(
+        &self,
+        sql: &str,
+        keys: &[ColumnValue],
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()));
+        let position = i64::try_from(offset.saturating_add(1)).unwrap_or(i64::MAX);
+        let take = i64::try_from(length).unwrap_or(i64::MAX);
+        query = query.bind(position).bind(take);
+        for key in keys {
+            if !key.value.is_null() {
+                query = bind_json_mysql(query, &key.value);
+            }
+        }
+        let row = query.fetch_optional(&self.pool).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        // A NULL cell and an empty one are both reported as an empty string;
+        // `None` is reserved for "no matching row".
+        let hex: Option<String> = row.try_get(0)?;
+        Ok(Some(hex.unwrap_or_default()))
     }
 }
 
@@ -112,7 +198,7 @@ async fn execute_on_connection(
         return Err("SQL 不能为空".to_string());
     }
 
-    if is_read_query(sql) {
+    if is_read_query("mysql", sql) {
         let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .fetch_all(&mut *connection)
             .await
@@ -223,7 +309,10 @@ impl DatabaseDriver for MySqlDriver {
         .fetch_all(&self.pool)
         .await
         .map_err(|error| format!("读取数据库列表失败: {error}"))?;
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .filter(|name| !self.hidden_schema(name))
+            .collect())
     }
 
     async fn context(&self) -> (Option<String>, Option<String>) {
@@ -410,6 +499,7 @@ impl DatabaseDriver for MySqlDriver {
             }
         }
 
+        map.retain(|database, _| !self.hidden_schema(database));
         Ok(map
             .into_iter()
             .map(|(database, objects)| DatabaseObjects { database, objects })
@@ -495,7 +585,9 @@ impl DatabaseDriver for MySqlDriver {
         // Do not escalate to KILL <id>: that would drop the connection and
         // any open transaction.
         let sql = format!("KILL QUERY {backend_id}");
-        match sqlx::query(sqlx::AssertSqlSafe(sql))
+        // KILL is a control command; PolarDB-X only accepts it through the
+        // text protocol, where prepared statements are limited to DML.
+        match sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.pool)
             .await
         {
@@ -996,7 +1088,10 @@ impl DatabaseDriver for MySqlDriver {
 
     async fn dump_insert_plan(&self, table: &str) -> Result<(Vec<String>, String), String> {
         let database = self.current_database().await;
-        let generated: HashSet<String> = sqlx::query_scalar(
+        // `EXTRA` is not exposed by every MySQL-compatible server; fall back to
+        // `GENERATION_EXPRESSION` and, failing that, treat no column as
+        // generated instead of blocking the whole export.
+        let generated: HashSet<String> = match sqlx::query_scalar(
             "SELECT column_name FROM information_schema.columns \
              WHERE table_schema = ? AND table_name = ? \
                AND UPPER(extra) LIKE '%GENERATED%'",
@@ -1005,7 +1100,19 @@ impl DatabaseDriver for MySqlDriver {
         .bind(table)
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| format!("读取生成列失败: {error}"))?
+        {
+            Ok(names) => names,
+            Err(_) => sqlx::query_scalar(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_schema = ? AND table_name = ? \
+                   AND generation_expression <> ''",
+            )
+            .bind(&database)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default(),
+        }
         .into_iter()
         .collect();
         let columns = self
@@ -1029,30 +1136,74 @@ impl DatabaseDriver for MySqlDriver {
         }
         let database = self.current_database().await;
         let metadata = self.list_columns(table).await?;
-        let expressions = columns
+        let oceanbase = self.flavor == "oceanbase";
+        let (expressions, modes): (Vec<String>, Vec<DumpLiteral>) = columns
             .iter()
             .map(|name| {
                 metadata
                     .iter()
                     .find(|column| &column.name == name)
-                    .map(mysql_dump_expression)
-                    .unwrap_or_else(|| format!("QUOTE({})", quote_identifier(name)))
+                    .map(|column| mysql_dump_expression(column, oceanbase))
+                    .unwrap_or_else(|| {
+                        if oceanbase {
+                            (quote_identifier(name), DumpLiteral::Text)
+                        } else {
+                            (
+                                format!("QUOTE({})", quote_identifier(name)),
+                                DumpLiteral::Sql,
+                            )
+                        }
+                    })
             })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .unzip();
+        let expressions = expressions.join(", ");
         let sql = format!(
             "SELECT {expressions} FROM {}",
             qualified_identifier(&database, table)
         );
-        let mut stream = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(&self.pool);
+        // The text protocol keeps CAST(... AS UNSIGNED) and the other dump
+        // expressions as their textual form; the binary protocol would return
+        // BIT as raw numeric bytes and corrupt the generated literal.
+        let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch(&self.pool);
         let mut count = 0u64;
-        while let Some(row) = stream
-            .try_next()
-            .await
-            .map_err(|error| format!("读取表数据失败: {error}"))?
-        {
+        loop {
+            let next = stream.try_next().await;
+            let row = match next {
+                Ok(row) => row,
+                Err(error) => {
+                    let detail = if count == 0 {
+                        match self
+                            .identify_dump_failure(table, columns, oceanbase)
+                            .await
+                        {
+                            Some((column, cause)) => {
+                                format!("列「{column}」生成字面量失败: {cause}（原错误: {error}）")
+                            }
+                            None => error.to_string(),
+                        }
+                    } else {
+                        error.to_string()
+                    };
+                    return Err(format!("读取表 {table} 的数据失败: {detail}"));
+                }
+            };
+            let Some(row) = row else {
+                break;
+            };
             let values = (0..columns.len())
-                .map(|index| row.try_get::<Option<String>, _>(index).ok().flatten())
+                .map(|index| {
+                    // The expressions above always return text (or NULL), so
+                    // decode without the declared-type compatibility check;
+                    // CAST(... AS UNSIGNED) reports a numeric type.
+                    row.try_get_unchecked::<Option<String>, _>(index)
+                        .ok()
+                        .flatten()
+                        .map(|text| match modes[index] {
+                            DumpLiteral::Sql => text,
+                            DumpLiteral::Text => mysql_quote_literal(&text),
+                            DumpLiteral::Hex => format!("X'{text}'"),
+                        })
+                })
                 .collect::<Vec<_>>();
             sink(values)?;
             count += 1;
@@ -1127,7 +1278,20 @@ impl DatabaseDriver for MySqlDriver {
         let result = query
             .execute(&self.pool)
             .await
-            .map_err(|error| format!("更新行失败: {error}"))?;
+            .map_err(|error| {
+                // Some MySQL-compatible kernels (older OceanBase, distributed
+                // engines such as TDSQL / PolarDB-X) reject LIMIT on UPDATE.
+                // Only tables without a primary key need it here.
+                if single_row && syntax_error(&error) {
+                    format!(
+                        "更新行失败: {error}（{} 可能不支持带 LIMIT 的 UPDATE，\
+                         该表没有主键，请先添加主键后再编辑）",
+                        crate::flavor::label("mysql", &self.flavor)
+                    )
+                } else {
+                    format!("更新行失败: {error}")
+                }
+            })?;
 
         Ok(result.rows_affected())
     }
@@ -1198,7 +1362,17 @@ impl DatabaseDriver for MySqlDriver {
         let result = query
             .execute(&self.pool)
             .await
-            .map_err(|error| format!("删除行失败: {error}"))?;
+            .map_err(|error| {
+                if single_row && syntax_error(&error) {
+                    format!(
+                        "删除行失败: {error}（{} 可能不支持带 LIMIT 的 DELETE，\
+                         该表没有主键，请先添加主键后再删除）",
+                        crate::flavor::label("mysql", &self.flavor)
+                    )
+                } else {
+                    format!("删除行失败: {error}")
+                }
+            })?;
 
         Ok(result.rows_affected())
     }
@@ -1228,31 +1402,40 @@ impl DatabaseDriver for MySqlDriver {
             })
             .collect::<Vec<_>>()
             .join(" AND ");
+        let column_name = quote_identifier(column);
         let sql = format!(
-            "SELECT HEX(SUBSTRING(CAST({} AS BINARY), ?, ?)) FROM {table_ref} WHERE {where_clause} LIMIT 1",
-            quote_identifier(column)
+            "SELECT HEX(SUBSTRING(CAST({column_name} AS BINARY), ?, ?)) FROM {table_ref} WHERE {where_clause} LIMIT 1"
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-        let position = i64::try_from(offset.saturating_add(1)).unwrap_or(i64::MAX);
-        let take = i64::try_from(length).unwrap_or(i64::MAX);
-        query = query.bind(position).bind(take);
-        for key in keys {
-            if !key.value.is_null() {
-                query = bind_json_mysql(query, &key.value);
-            }
-        }
-        let row = query
-            .fetch_optional(&self.pool)
+        let hex = match self
+            .fetch_cell_hex(&sql, keys, offset, length)
             .await
-            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
-        let Some(row) = row else {
+        {
+            Ok(hex) => hex,
+            // Some MySQL-compatible servers (e.g. OceanBase) may not support
+            // CAST AS BINARY; read the bytes without the cast instead.
+            Err(error) if self.flavor == "oceanbase" => {
+                let fallback = format!(
+                    "SELECT HEX(SUBSTRING({column_name}, ?, ?)) FROM {table_ref} WHERE {where_clause} LIMIT 1"
+                );
+                self.fetch_cell_hex(&fallback, keys, offset, length)
+                    .await
+                    .map_err(|fallback_error| {
+                        format!(
+                            "读取单元格字节失败（列 {column}）: {error}；回退读取也失败: {fallback_error}"
+                        )
+                    })?
+            }
+            Err(error) => {
+                return Err(format!("读取单元格字节失败（列 {column}）: {error}"));
+            }
+        };
+        let Some(hex) = hex else {
             return Err("找不到匹配的行".to_string());
         };
-        let hex: Option<String> = row
-            .try_get(0)
-            .map_err(|error| format!("读取单元格字节失败: {error}"))?;
-        hex.filter(|value| !value.is_empty())
-            .ok_or_else(|| "该字段为 NULL 或没有可读取的字节".to_string())
+        if hex.is_empty() {
+            return Err("该字段为 NULL 或没有可读取的字节".to_string());
+        }
+        Ok(hex)
     }
 
     async fn object_ddl(&self, kind: &str, name: &str) -> Result<String, String> {
@@ -1269,10 +1452,27 @@ impl DatabaseDriver for MySqlDriver {
             _ => return Err("MySQL 不支持读取该对象类型的 DDL".to_string()),
         };
 
-        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(query))
+        let rows = match sqlx::raw_sql(sqlx::AssertSqlSafe(query))
             .fetch_all(&self.pool)
             .await
-            .map_err(|error| format!("读取 DDL 失败（数据库 {database} · {name}）: {error}"))?;
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                if kind == "event" {
+                    return mysql_event_ddl(&self.pool, &database, name)
+                        .await
+                        .map_err(|fallback| {
+                            format!(
+                                "读取 DDL 失败（数据库 {database} · {name}）: {error}；\
+                                 回退读取事件定义也失败: {fallback}"
+                            )
+                        });
+                }
+                return Err(format!(
+                    "读取 DDL 失败（数据库 {database} · {name}）: {error}"
+                ));
+            }
+        };
 
         rows.first()
             .and_then(|row| row_text(row, value_index))
@@ -1290,29 +1490,63 @@ impl DatabaseDriver for MySqlDriver {
         if name.is_empty() {
             return Err("数据库名称不能为空".to_string());
         }
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "information_schema" | "mysql" | "performance_schema" | "sys"
-        ) {
+        if self.protected_schema(name) {
             return Err("不能创建或覆盖系统数据库".to_string());
         }
         let charset = charset.unwrap_or("utf8mb4").trim().to_ascii_lowercase();
-        const CHARSETS: &[&str] = &[
-            "utf8mb4", "utf8", "utf8mb3", "latin1", "gbk", "big5", "binary",
-        ];
-        if !CHARSETS.contains(&charset.as_str()) {
-            return Err("不支持的字符集".to_string());
+        if !schema_token(&charset) {
+            return Err("字符集只能包含字母、数字和下划线".to_string());
+        }
+        // Ask the server instead of a fixed list: OceanBase supports charsets
+        // (e.g. gb18030) that the classic MySQL whitelist misses, and support
+        // differs by version. Fall back to the MySQL set if the view is absent.
+        match sqlx::query_scalar::<_, String>(
+            "SELECT character_set_name FROM information_schema.character_sets \
+             WHERE character_set_name = ? LIMIT 1",
+        )
+        .bind(&charset)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(format!("服务器不支持字符集: {charset}")),
+            Err(_) => {
+                const CHARSETS: &[&str] = &[
+                    "utf8mb4", "utf8", "utf8mb3", "latin1", "gbk", "big5", "binary",
+                ];
+                if !CHARSETS.contains(&charset.as_str()) {
+                    return Err("不支持的字符集".to_string());
+                }
+            }
         }
         let mut sql = format!(
             "CREATE DATABASE {} CHARACTER SET {charset}",
             quote_identifier(name)
         );
         if let Some(collation) = collation.map(str::trim).filter(|value| !value.is_empty()) {
-            if !collation
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '_')
-            {
+            if !schema_token(collation) {
                 return Err("排序规则只能包含字母、数字和下划线".to_string());
+            }
+            match sqlx::query_scalar::<_, String>(
+                "SELECT character_set_name FROM information_schema.collations \
+                 WHERE collation_name = ? LIMIT 1",
+            )
+            .bind(collation)
+            .fetch_optional(&self.pool)
+            .await
+            {
+                Ok(Some(collation_charset)) => {
+                    if !collation_charset.eq_ignore_ascii_case(&charset) {
+                        return Err(format!(
+                            "排序规则 {collation} 属于字符集 {collation_charset}，\
+                             与所选字符集 {charset} 不匹配"
+                        ));
+                    }
+                }
+                Ok(None) => return Err(format!("服务器不支持排序规则: {collation}")),
+                // Compatible servers may not expose the view; let the server
+                // validate the collation in that case.
+                Err(_) => {}
             }
             sql.push_str(&format!(" COLLATE {collation}"));
         }
@@ -1328,10 +1562,7 @@ impl DatabaseDriver for MySqlDriver {
         if name.is_empty() {
             return Err("数据库名称不能为空".to_string());
         }
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "information_schema" | "mysql" | "performance_schema" | "sys"
-        ) {
+        if self.protected_schema(name) {
             return Err("不能删除系统数据库".to_string());
         }
         if self.current_database().await == name {
@@ -1485,10 +1716,14 @@ async fn mysql_indexes(
     .map_err(|error| format!("读取索引失败: {error}"))?;
 
     let mut indexes: BTreeMap<String, IndexInfo> = BTreeMap::new();
+    // MySQL 8 functional index parts have a NULL column_name. The expression
+    // cannot be reproduced as a plain column, so drop the whole index instead
+    // of emitting invalid CREATE INDEX SQL during schema sync.
+    let mut functional: HashSet<String> = HashSet::new();
     for row in rows {
         let name: String = row.try_get(0).unwrap_or_default();
         let non_unique: i64 = row.try_get(1).unwrap_or(1);
-        let column: String = row.try_get(2).unwrap_or_default();
+        let column: Option<String> = row.try_get(2).unwrap_or(None);
 
         let entry = indexes.entry(name.clone()).or_insert_with(|| IndexInfo {
             primary: name.eq_ignore_ascii_case("PRIMARY"),
@@ -1496,10 +1731,19 @@ async fn mysql_indexes(
             columns: Vec::new(),
             unique: non_unique == 0,
         });
-        entry.columns.push(column);
+        match column {
+            Some(column) => entry.columns.push(column),
+            None => {
+                functional.insert(name);
+            }
+        }
     }
 
-    Ok(indexes.into_values().collect())
+    Ok(indexes
+        .into_iter()
+        .filter(|(name, _)| !functional.contains(name))
+        .map(|(_, index)| index)
+        .collect())
 }
 
 async fn mysql_foreign_keys(
@@ -1556,7 +1800,26 @@ fn quote_identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-fn mysql_dump_expression(column: &ColumnInfo) -> String {
+/// Charset / collation tokens that are interpolated into DDL.
+fn schema_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// How a dump expression's result becomes a SQL literal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DumpLiteral {
+    /// The expression already yields the literal text (or SQL NULL).
+    Sql,
+    /// Raw text that still needs quoting/escaping in Rust.
+    Text,
+    /// Hex text that still needs to be wrapped as `X'...'` in Rust.
+    Hex,
+}
+
+fn mysql_dump_expression(column: &ColumnInfo, oceanbase: bool) -> (String, DumpLiteral) {
     let name = quote_identifier(&column.name);
     let data_type = column.data_type.trim().to_ascii_lowercase();
     let base = data_type
@@ -1564,7 +1827,7 @@ fn mysql_dump_expression(column: &ColumnInfo) -> String {
         .next()
         .unwrap_or("");
     if base == "bit" {
-        return format!("CAST({name} AS UNSIGNED)");
+        return (format!("CAST({name} AS UNSIGNED)"), DumpLiteral::Sql);
     }
     if matches!(
         base,
@@ -1583,7 +1846,15 @@ fn mysql_dump_expression(column: &ColumnInfo) -> String {
             | "multipolygon"
             | "geometrycollection"
     ) {
-        return format!("CONCAT(\"X'\", HEX({name}), \"'\")");
+        // OceanBase avoids CONCAT here; the hex text is wrapped in Rust.
+        return if oceanbase {
+            (format!("HEX({name})"), DumpLiteral::Hex)
+        } else {
+            (
+                format!("CONCAT(\"X'\", HEX({name}), \"'\")"),
+                DumpLiteral::Sql,
+            )
+        };
     }
     if matches!(
         base,
@@ -1602,13 +1873,113 @@ fn mysql_dump_expression(column: &ColumnInfo) -> String {
             | "bool"
             | "boolean"
     ) {
-        return format!("CAST({name} AS CHAR)");
+        return (format!("CAST({name} AS CHAR)"), DumpLiteral::Sql);
     }
-    format!("QUOTE({name})")
+    if oceanbase {
+        // QUOTE() is not part of the compatibility surface we rely on for
+        // OceanBase. Plain text columns are selected as-is and escaped in
+        // Rust; every other type goes through CAST AS CHAR.
+        if matches!(
+            base,
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
+        ) {
+            return (name, DumpLiteral::Text);
+        }
+        return (format!("CAST({name} AS CHAR)"), DumpLiteral::Sql);
+    }
+    (format!("QUOTE({name})"), DumpLiteral::Sql)
+}
+
+/// Client-side equivalent of MySQL's `QUOTE()` for text values.
+fn mysql_quote_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for character in value.chars() {
+        match character {
+            '\0' => out.push_str("\\0"),
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1a}' => out.push_str("\\Z"),
+            _ => out.push(character),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn qualified_identifier(database: &str, name: &str) -> String {
     format!("{}.{}", quote_identifier(database), quote_identifier(name))
+}
+
+/// OceanBase (and some compatible servers) do not implement
+/// `SHOW CREATE EVENT`; rebuild an approximate DDL from information_schema.
+async fn mysql_event_ddl(pool: &MySqlPool, database: &str, name: &str) -> Result<String, String> {
+    let row = sqlx::query(
+        "SELECT event_definition, event_type, execute_at, interval_value, \
+                interval_field, starts, ends, status, on_completion, event_comment \
+         FROM information_schema.events \
+         WHERE event_schema = ? AND event_name = ? LIMIT 1",
+    )
+    .bind(database)
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("读取事件定义失败: {error}"))?
+    .ok_or_else(|| format!("事件不存在: {name}"))?;
+
+    let text = |index: usize| row_text(&row, index).unwrap_or_default();
+    let literal = |value: &str| value.replace('\'', "''");
+    let schedule = if text(1).eq_ignore_ascii_case("ONE TIME") {
+        let at = text(2);
+        if at.is_empty() {
+            "AT CURRENT_TIMESTAMP".to_string()
+        } else {
+            format!("AT '{}'", literal(&at))
+        }
+    } else {
+        let value = text(3);
+        let field = text(4);
+        if value.is_empty() || field.is_empty() {
+            "EVERY 1 DAY".to_string()
+        } else {
+            let mut clause = format!("EVERY {value} {field}");
+            let starts = text(5);
+            if !starts.is_empty() {
+                clause.push_str(&format!(" STARTS '{}'", literal(&starts)));
+            }
+            let ends = text(6);
+            if !ends.is_empty() {
+                clause.push_str(&format!(" ENDS '{}'", literal(&ends)));
+            }
+            clause
+        }
+    };
+    let completion = if text(8).eq_ignore_ascii_case("PRESERVE") {
+        " ON COMPLETION PRESERVE"
+    } else {
+        ""
+    };
+    let status = if text(7).eq_ignore_ascii_case("DISABLED") {
+        "DISABLE"
+    } else {
+        "ENABLE"
+    };
+
+    let mut ddl = String::from(
+        "-- 近似 DDL：服务器不支持 SHOW CREATE EVENT，以下由 information_schema.events 拼装\n",
+    );
+    ddl.push_str(&format!(
+        "CREATE EVENT {}\n  ON SCHEDULE {schedule}{completion}\n  {status}\n",
+        quote_identifier(name)
+    ));
+    let comment = text(9);
+    if !comment.is_empty() {
+        ddl.push_str(&format!("  COMMENT '{}'\n", literal(&comment)));
+    }
+    ddl.push_str(&format!("  DO {}\n", text(0)));
+    Ok(ddl)
 }
 
 /// SHOW CREATE results can arrive as TEXT or BLOB and may use the server's
@@ -1642,6 +2013,114 @@ fn bind_json_mysql<'q>(
         }
         Value::String(value) => query.bind(value.as_str()),
         other => query.bind(other.to_string()),
+    }
+}
+
+/// Whether a server error looks like a rejected syntax / unsupported feature.
+fn syntax_error(error: &sqlx::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("syntax")
+        || text.contains("unsupported")
+        || text.contains("not support")
+        || text.contains("does not support")
+        || text.contains("doesn't support")
+        || text.contains("不支持")
+}
+
+/// Last-resort temporal decoding for rows that are not plain text.
+fn decode_temporal_fallback(row: &MySqlRow, index: usize) -> Value {
+    if let Ok(Some(value)) = row.try_get::<Option<NaiveDate>, _>(index) {
+        return Value::String(value.to_string());
+    }
+    if let Ok(Some(value)) = row.try_get::<Option<NaiveDateTime>, _>(index) {
+        return Value::String(value.to_string());
+    }
+    row.try_get::<Option<NaiveTime>, _>(index)
+        .ok()
+        .flatten()
+        .map(|value| Value::String(value.to_string()))
+        .unwrap_or(Value::Null)
+}
+
+fn temporal_to_json(row: &MySqlRow, index: usize, type_name: &str) -> Value {
+    if let Ok(Some(bytes)) = row.try_get_unchecked::<Option<&[u8]>, _>(index) {
+        // Text-protocol rows are already the server's text form.
+        if !bytes.is_empty() && bytes.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ') {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return Value::String(text.to_string());
+            }
+        }
+        // Binary-protocol rows carry the packed MYSQL_TIME payload (the
+        // length prefix is already stripped by sqlx).
+        if let Some(text) = packed_temporal(bytes, type_name) {
+            return Value::String(text);
+        }
+    }
+    decode_temporal_fallback(row, index)
+}
+
+/// Format a packed binary-protocol temporal value as MySQL would print it.
+fn packed_temporal(bytes: &[u8], type_name: &str) -> Option<String> {
+    fn date(bytes: &[u8]) -> String {
+        format!(
+            "{:04}-{:02}-{:02}",
+            u16::from_le_bytes([bytes[0], bytes[1]]),
+            bytes[2],
+            bytes[3]
+        )
+    }
+    match type_name {
+        "DATE" => match bytes.len() {
+            0 => Some("0000-00-00".to_string()),
+            4 => Some(date(bytes)),
+            _ => None,
+        },
+        "DATETIME" | "TIMESTAMP" => match bytes.len() {
+            0 => Some("0000-00-00 00:00:00".to_string()),
+            4 => Some(format!("{} 00:00:00", date(bytes))),
+            7 | 11 => {
+                let mut text = format!(
+                    "{} {:02}:{:02}:{:02}",
+                    date(bytes),
+                    bytes[4],
+                    bytes[5],
+                    bytes[6]
+                );
+                if bytes.len() == 11 {
+                    let micros =
+                        u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+                    if micros != 0 {
+                        text.push_str(&format!(".{micros:06}"));
+                    }
+                }
+                Some(text)
+            }
+            _ => None,
+        },
+        "TIME" => match bytes.len() {
+            0 => Some("00:00:00".to_string()),
+            8 | 12 => {
+                let negative = bytes[0] == 1;
+                let days = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                let hours = days * 24 + u32::from(bytes[5]);
+                let mut text = format!(
+                    "{}{hours:02}:{:02}:{:02}",
+                    if negative { "-" } else { "" },
+                    bytes[6],
+                    bytes[7]
+                );
+                if bytes.len() == 12 {
+                    let micros =
+                        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                    if micros != 0 {
+                        text.push_str(&format!(".{micros:06}"));
+                    }
+                }
+                Some(text)
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1687,24 +2166,12 @@ fn value_to_json(row: &MySqlRow, index: usize) -> Value {
                 .map(Value::from)
                 .unwrap_or(Value::Null)
         }
-        "DATE" => row
-            .try_get::<Option<NaiveDate>, _>(index)
-            .ok()
-            .flatten()
-            .map(|value| Value::String(value.to_string()))
-            .unwrap_or(Value::Null),
-        "DATETIME" | "TIMESTAMP" => row
-            .try_get::<Option<NaiveDateTime>, _>(index)
-            .ok()
-            .flatten()
-            .map(|value| Value::String(value.to_string()))
-            .unwrap_or(Value::Null),
-        "TIME" => row
-            .try_get::<Option<NaiveTime>, _>(index)
-            .ok()
-            .flatten()
-            .map(|value| Value::String(value.to_string()))
-            .unwrap_or(Value::Null),
+        // Temporal values arrive as text in the text protocol but as packed
+        // binary structs in the binary protocol. Inspect the raw bytes first:
+        // printable payload is the server text form (zero dates, TIME values
+        // beyond 24 hours); otherwise decode the packed struct, because chrono
+        // rejects exactly those valid MySQL values.
+        "DATE" | "DATETIME" | "TIMESTAMP" | "TIME" => temporal_to_json(row, index, &type_name),
         "JSON" => row
             .try_get::<Option<serde_json::Value>, _>(index)
             .ok()
@@ -1767,20 +2234,92 @@ mod tests {
             comment: None,
         };
         assert_eq!(
-            mysql_dump_expression(&column("payload", "longblob")),
-            "CONCAT(\"X'\", HEX(`payload`), \"'\")"
+            mysql_dump_expression(&column("payload", "longblob"), false),
+            (
+                "CONCAT(\"X'\", HEX(`payload`), \"'\")".to_string(),
+                DumpLiteral::Sql,
+            )
         );
         assert_eq!(
-            mysql_dump_expression(&column("amount", "decimal(10,2)")),
-            "CAST(`amount` AS CHAR)"
+            mysql_dump_expression(&column("amount", "decimal(10,2)"), false),
+            ("CAST(`amount` AS CHAR)".to_string(), DumpLiteral::Sql)
         );
         assert_eq!(
-            mysql_dump_expression(&column("name", "varchar(255)")),
-            "QUOTE(`name`)"
+            mysql_dump_expression(&column("name", "varchar(255)"), false),
+            ("QUOTE(`name`)".to_string(), DumpLiteral::Sql)
         );
         assert_eq!(
-            mysql_dump_expression(&column("flags", "bit(8)")),
-            "CAST(`flags` AS UNSIGNED)"
+            mysql_dump_expression(&column("flags", "bit(8)"), false),
+            ("CAST(`flags` AS UNSIGNED)".to_string(), DumpLiteral::Sql)
+        );
+    }
+
+    #[test]
+    fn oceanbase_dump_literals_avoid_quote() {
+        let column = |name: &str, data_type: &str| ColumnInfo {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            nullable: true,
+            primary_key: false,
+            auto_increment: false,
+            default_value: None,
+            comment: None,
+        };
+        // Text columns are selected raw and escaped client-side.
+        assert_eq!(
+            mysql_dump_expression(&column("name", "varchar(255)"), true),
+            ("`name`".to_string(), DumpLiteral::Text)
+        );
+        // Binary columns return hex text that Rust wraps as X'...'.
+        assert_eq!(
+            mysql_dump_expression(&column("payload", "longblob"), true),
+            ("HEX(`payload`)".to_string(), DumpLiteral::Hex)
+        );
+        // Everything else uses basic CAST expressions only.
+        for data_type in ["decimal(10,2)", "datetime", "json", "bit(8)"] {
+            let (expression, mode) =
+                mysql_dump_expression(&column("value", data_type), true);
+            assert!(!expression.contains("QUOTE"), "{expression}");
+            assert_eq!(mode, DumpLiteral::Sql, "{expression}");
+        }
+    }
+
+    #[test]
+    fn quotes_text_literals_client_side() {
+        assert_eq!(mysql_quote_literal("plain"), "'plain'");
+        assert_eq!(
+            mysql_quote_literal("it's\\a\nline\r\u{1a}"),
+            "'it\\'s\\\\a\\nline\\r\\Z'"
+        );
+    }
+
+    #[test]
+    fn decodes_packed_binary_temporal_values() {
+        // DATE / DATETIME 2024-01-02 and the zero date (empty payload).
+        assert_eq!(
+            packed_temporal(&[0xE8, 0x07, 1, 2], "DATE").as_deref(),
+            Some("2024-01-02")
+        );
+        assert_eq!(
+            packed_temporal(&[], "DATE").as_deref(),
+            Some("0000-00-00")
+        );
+        assert_eq!(
+            packed_temporal(&[0xE8, 0x07, 1, 2, 3, 4, 5], "DATETIME").as_deref(),
+            Some("2024-01-02 03:04:05")
+        );
+        assert_eq!(
+            packed_temporal(
+                &[0xE8, 0x07, 1, 2, 3, 4, 5, 0x40, 0xE2, 0x01, 0x00],
+                "DATETIME"
+            )
+            .as_deref(),
+            Some("2024-01-02 03:04:05.123456")
+        );
+        // Negative TIME with days = 1, hours = 2.
+        assert_eq!(
+            packed_temporal(&[1, 1, 0, 0, 0, 2, 30, 45], "TIME").as_deref(),
+            Some("-26:30:45")
         );
     }
 

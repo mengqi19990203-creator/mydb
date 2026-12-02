@@ -48,6 +48,10 @@ import {
   writeClipboardHtml,
 } from "../lib/clipboard";
 import {
+  guardFormulaText,
+  loadCsvFormulaGuard,
+} from "../lib/csv-safety";
+import {
   buildCopyResult,
   copyExtractorLabel,
   loadCopyExtractorSettings,
@@ -3249,9 +3253,10 @@ function goToPage() {
   });
 }
 
-function csvEscape(value: unknown): string {
+function csvEscape(value: unknown, formulaGuard: boolean): string {
   if (isNull(value)) return "";
-  const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+  const raw = typeof value === "object" ? JSON.stringify(value) : String(value);
+  const text = guardFormulaText(raw, value, formulaGuard);
   if (/[",\n\r]/.test(text)) {
     return `"${text.replaceAll('"', '""')}"`;
   }
@@ -3259,9 +3264,16 @@ function csvEscape(value: unknown): string {
 }
 
 async function exportCsv() {
-  const lines = [visibleColumnNames.value.map(csvEscape).join(",")];
+  const formulaGuard = loadCsvFormulaGuard();
+  const lines = [
+    visibleColumnNames.value
+      .map((column) => csvEscape(column, formulaGuard))
+      .join(","),
+  ];
   for (const row of pageVisibleRows.value) {
-    lines.push(row.map(csvEscape).join(","));
+    lines.push(
+      row.map((value) => csvEscape(value, formulaGuard)).join(","),
+    );
   }
 
   const path = await saveDialog({

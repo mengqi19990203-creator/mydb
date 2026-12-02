@@ -183,6 +183,15 @@ fn target_for(config: &ConnectionConfig) -> String {
     }
 }
 
+/// Protocol-compatible vendors reuse a driver; report the flavor for display.
+fn display_driver(config: &ConnectionConfig) -> String {
+    if config.flavor.is_empty() {
+        config.driver.clone()
+    } else {
+        config.flavor.clone()
+    }
+}
+
 fn scope_label(database: &str, schema: Option<&str>) -> String {
     match (database.trim(), schema.map(str::trim).filter(|s| !s.is_empty())) {
         ("", _) => "—".to_string(),
@@ -407,15 +416,30 @@ async fn sql_server_sections(
     config: &ConnectionConfig,
     driver_kind: &str,
 ) -> Result<(String, Vec<InfoSection>), String> {
-    let snapshot = super::server::collect_server_snapshot(driver, driver_kind).await?;
+    let snapshot =
+        super::server::collect_server_snapshot(driver, driver_kind, &config.flavor).await?;
     let mut sections = Vec::new();
 
+    let oceanbase = config.driver == "mysql" && config.flavor == "oceanbase";
+    let driver_label = if oceanbase {
+        "OCEANBASE".to_string()
+    } else {
+        driver_kind.to_ascii_uppercase()
+    };
     let mut server_fields = vec![
-        field("驱动", driver_kind.to_ascii_uppercase()),
+        field("驱动", driver_label),
         field("版本", dash(&snapshot.version)),
         field("当前用户", dash(&snapshot.current_user)),
         field("当前库", dash(&snapshot.current_database)),
     ];
+    // A connection saved as plain MySQL may still point at OceanBase; say so
+    // without overriding the configured driver label.
+    if driver_kind == "mysql"
+        && !oceanbase
+        && snapshot.version.to_ascii_lowercase().contains("oceanbase")
+    {
+        server_fields.push(field("服务器类型", "OceanBase（MySQL 兼容模式）"));
+    }
     if driver_kind == "postgres" {
         server_fields.push(field(
             "当前模式",
@@ -1439,7 +1463,7 @@ pub async fn server_info(
     let target = target_for(&config);
     let connection_name = config.name.clone();
     Ok(ServerInfo {
-        driver,
+        driver: display_driver(&config),
         connection_name,
         target,
         scope,
@@ -1521,7 +1545,7 @@ pub async fn object_info(
     };
 
     Ok(ObjectInfo {
-        driver,
+        driver: display_driver(&config),
         kind,
         name,
         scope: scope_label,

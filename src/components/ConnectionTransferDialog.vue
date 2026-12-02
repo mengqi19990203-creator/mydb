@@ -3,6 +3,8 @@ import { computed, ref, watch } from "vue";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
+import { driverLabel } from "../lib/driver";
+import { FLAVORS, defaultPortFor } from "../lib/flavors";
 import type {
   ConnectionConfig,
   ConnectionGroupInfo,
@@ -24,6 +26,7 @@ const emit = defineEmits<{
 interface ImportedConnection {
   name: string;
   driver: Driver;
+  flavor?: string;
   group: string;
   color: string;
   file: string;
@@ -103,6 +106,7 @@ function exportPayload() {
     .map((connection) => ({
       name: connection.name,
       driver: connection.driver,
+      flavor: connection.flavor ?? "",
       group: connection.group,
       color: connection.color,
       file: connection.file,
@@ -149,27 +153,36 @@ async function exportConnections() {
   }
 }
 
-function driverFromProvider(provider: string): Driver | null {
+function driverFromProvider(
+  provider: string,
+): { driver: Driver; flavor?: string } | null {
   const value = provider.toLowerCase();
-  if (value.includes("mysql") || value.includes("maria")) return "mysql";
-  if (value.includes("postgres")) return "postgres";
-  if (value.includes("sqlite")) return "sqlite";
-  if (value.includes("mongo")) return "mongodb";
+  const known = FLAVORS.find(
+    (item) =>
+      value === item.id || value.includes(item.label.toLowerCase()),
+  );
+  if (known) return { driver: known.driver, flavor: known.id };
+  if (value.includes("mysql") || value.includes("maria")) return { driver: "mysql" };
+  if (value.includes("postgres")) return { driver: "postgres" };
+  if (value.includes("sqlite")) return { driver: "sqlite" };
+  if (value.includes("mongo")) return { driver: "mongodb" };
   return null;
 }
 
 function emptyConnection(
   name: string,
   driver: Driver,
+  flavor?: string,
 ): ImportedConnection {
   return {
     name,
     driver,
+    flavor,
     group: "",
     color: "#58a6ff",
     file: "",
     host: "127.0.0.1",
-    port: driver === "mysql" ? 3306 : driver === "postgres" ? 5432 : driver === "mongodb" ? 27017 : 0,
+    port: defaultPortFor(driver, flavor),
     username: driver === "postgres" ? "postgres" : "root",
     database: driver === "postgres" ? "postgres" : driver === "mysql" ? "mysql" : driver === "mongodb" ? "admin" : "",
     mongoAuthSource: driver === "mongodb" ? "admin" : "",
@@ -193,9 +206,11 @@ function parseMydb(raw: Record<string, unknown>): ImportedConnection[] {
     const record = item as Record<string, unknown>;
     const driver = String(record.driver ?? "");
     if (!["mysql", "postgres", "sqlite", "redis", "mongodb"].includes(driver)) return [];
+    const flavor = String(record.flavor ?? "");
     const base = emptyConnection(
       String(record.name ?? "导入连接"),
       driver as Driver,
+      flavor,
     );
     return [
       {
@@ -230,10 +245,11 @@ function parseDbeaver(raw: Record<string, unknown>): ImportedConnection[] {
     (item) => {
       if (!item || typeof item !== "object") return [];
       const record = item as Record<string, unknown>;
-      const driver = driverFromProvider(
+      const picked = driverFromProvider(
         String(record.provider ?? record.driver ?? ""),
       );
-      if (!driver) return [];
+      if (!picked) return [];
+      const driver = picked.driver;
       const configuration =
         record.configuration && typeof record.configuration === "object"
           ? (record.configuration as Record<string, unknown>)
@@ -241,7 +257,7 @@ function parseDbeaver(raw: Record<string, unknown>): ImportedConnection[] {
       const name = String(
         record.name ?? configuration.name ?? "DBeaver 连接",
       );
-      const base = emptyConnection(name, driver);
+      const base = emptyConnection(name, driver, picked.flavor);
       const url = String(configuration.url ?? "");
       let host = String(configuration.host ?? base.host);
       let port = Number(configuration.port ?? base.port) || base.port;
@@ -282,13 +298,15 @@ function parseNavicat(text: string): ImportedConnection[] {
     for (const attribute of Array.from(node.attributes)) {
       attributes[attribute.name.toLowerCase()] = attribute.value;
     }
-    const driver = driverFromProvider(
+    const picked = driverFromProvider(
       attributes.conntype ?? attributes.type ?? "",
     );
-    if (!driver) return [];
+    if (!picked) return [];
+    const driver = picked.driver;
     const base = emptyConnection(
       attributes.connectionname ?? attributes.name ?? "Navicat 连接",
       driver,
+      picked.flavor,
     );
     return [
       {
@@ -468,7 +486,7 @@ async function importConnections() {
                 @change="toggleExport(connection.id)"
               />
               <span>{{ connection.name }}</span>
-              <span class="hint">{{ connection.driver }} · {{ connection.group || "未分组" }}</span>
+              <span class="hint">{{ driverLabel(connection.driver, connection.flavor) }} · {{ connection.group || "未分组" }}</span>
             </label>
           </div>
         </section>
@@ -503,7 +521,7 @@ async function importConnections() {
               />
               <span>{{ connection.name }}</span>
               <span class="hint">
-                {{ connection.driver }} · {{ connection.host || connection.file }}
+                {{ driverLabel(connection.driver, connection.flavor) }} · {{ connection.host || connection.file }}
               </span>
             </label>
           </div>

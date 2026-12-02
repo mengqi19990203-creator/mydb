@@ -16,6 +16,10 @@ import {
   saveDangerConfirm,
 } from "../lib/dangerous-sql";
 import {
+  loadCsvFormulaGuard,
+  saveCsvFormulaGuard,
+} from "../lib/csv-safety";
+import {
   loadQueryRunMode,
   saveQueryRunMode,
   type QueryRunMode,
@@ -40,6 +44,7 @@ const emit = defineEmits<{
 const theme = ref<ThemeMode>("dark");
 const fontSize = ref(13);
 const dangerConfirm = ref(true);
+const csvFormulaGuard = ref(true);
 const runMode = ref<QueryRunMode>("statement");
 const autoReconnect = ref(true);
 const historyRetention = ref(1000);
@@ -62,6 +67,7 @@ function load() {
   theme.value = loadThemeMode();
   fontSize.value = loadEditorFontSize();
   dangerConfirm.value = loadDangerConfirm();
+  csvFormulaGuard.value = loadCsvFormulaGuard();
   runMode.value = loadQueryRunMode();
   autoReconnect.value = loadAutoReconnect();
   saved.value = false;
@@ -103,6 +109,12 @@ function changeFontSize() {
 function toggleDanger() {
   dangerConfirm.value = !dangerConfirm.value;
   saveDangerConfirm(dangerConfirm.value);
+  saved.value = true;
+}
+
+function toggleCsvFormulaGuard() {
+  csvFormulaGuard.value = !csvFormulaGuard.value;
+  saveCsvFormulaGuard(csvFormulaGuard.value);
   saved.value = true;
 }
 
@@ -279,6 +291,19 @@ onBeforeUnmount(() => {
               :checked="dangerConfirm"
               type="checkbox"
               @change="toggleDanger"
+            />
+          </label>
+          <label class="settings-row">
+            <span>
+              CSV 公式注入防护
+              <small class="settings-hint">
+                导出 CSV 时为以 =、+、-、@ 开头的文本加单引号前缀，防止在 Excel / Numbers 中被当作公式执行；纯数字与电话号不受影响
+              </small>
+            </span>
+            <input
+              :checked="csvFormulaGuard"
+              type="checkbox"
+              @change="toggleCsvFormulaGuard"
             />
           </label>
         </section>

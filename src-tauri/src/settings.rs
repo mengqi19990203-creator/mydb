@@ -68,9 +68,38 @@ pub fn save_at(path: &Path, settings: &AppSettings) -> Result<(), String> {
 pub(crate) fn write_json_atomic(path: &Path, raw: &str, label: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Connection metadata, SQL history and AI usage records are
+            // user-private; keep the whole configuration directory private.
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let temp_path = path.with_extension("json.tmp");
-    fs::write(&temp_path, raw).map_err(|error| format!("写入{label}失败: {error}"))?;
+    {
+        use std::io::Write;
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp_path)
+            .map_err(|error| format!("写入{label}失败: {error}"))?;
+        file.write_all(raw.as_bytes())
+            .map_err(|error| format!("写入{label}失败: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("写入{label}失败: {error}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
+    }
 
     #[cfg(windows)]
     if path.exists() {

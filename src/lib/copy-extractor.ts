@@ -114,7 +114,9 @@ export const DEFAULT_COPY_OPTIONS: CopyExtractorOptions = {
     quote: '"',
     quotePolicy: "minimal",
     headerCase: "preserve",
-    escapeFormulas: false,
+    // Spreadsheet formula injection is unsafe by default; users can opt out
+    // per copy in the advanced copy dialog.
+    escapeFormulas: true,
   },
   sql: {
     tableName: "",
@@ -232,7 +234,7 @@ export function normalizeCopyOptions(
           : '"',
       quotePolicy,
       headerCase,
-      escapeFormulas: dsv.escapeFormulas === true,
+      escapeFormulas: dsv.escapeFormulas !== false,
     },
     sql: {
       tableName:

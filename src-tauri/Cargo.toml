@@ -1,6 +1,6 @@
 [package]
 name = "mydb"
-version = "0.14.0"
+version = "0.15.0"
 description = "A lightweight, cross-platform database client"
 authors = ["Mengqi"]
 license = "Apache-2.0"

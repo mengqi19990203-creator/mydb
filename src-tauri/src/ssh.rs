@@ -123,12 +123,30 @@ impl client::Handler for ClientHandler {
             Ok(true) => Ok(true),
             Ok(false) => {
                 // Trust on first use: remember the key so later changes are detected.
-                let _ =
-                    russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, &public_key);
+                if let Err(error) = russh::keys::known_hosts::learn_known_hosts(
+                    &self.host,
+                    self.port,
+                    &public_key,
+                ) {
+                    // Do not fail the first connection just because the key could not
+                    // be persisted, but make the weakened TOFU state observable.
+                    eprintln!(
+                        "mydb SSH: failed to record host key for {}:{}: {error}",
+                        self.host, self.port
+                    );
+                }
                 Ok(true)
             }
-            Err(russh::keys::Error::KeyChanged { .. }) => Ok(false),
-            Err(_) => Ok(true),
+            // Fail closed on a changed key or an unreadable known_hosts file.
+            // Silently trusting a key that could not be verified would defeat
+            // host verification entirely.
+            Err(error) => {
+                eprintln!(
+                    "mydb SSH: host key verification failed for {}:{}: {error}",
+                    self.host, self.port
+                );
+                Err(error.into())
+            }
         }
     }
 }
@@ -227,7 +245,18 @@ async fn connect_ssh(
 
     let mut session = client::connect(config, (host, port), handler)
         .await
-        .map_err(|error| format!("SSH 连接失败: {error}"))?;
+        .map_err(|error| match error {
+            russh::Error::UnknownKey => format!(
+                "SSH 主机密钥校验失败：known_hosts 中没有可用的主机密钥，或密钥不匹配。确认主机身份后请更新 ~/.ssh/known_hosts（{host}:{port}）。"
+            ),
+            russh::Error::Keys(russh::keys::Error::KeyChanged { line }) => format!(
+                "SSH 主机密钥已变化（known_hosts 第 {line} 行，{host}:{port}），可能存在中间人攻击。确认主机身份后请删除旧记录并重新连接。"
+            ),
+            russh::Error::Keys(russh::keys::Error::IO(error)) => format!(
+                "SSH 主机密钥校验失败：无法读取 ~/.ssh/known_hosts（{error}）。"
+            ),
+            other => format!("SSH 连接失败: {other}"),
+        })?;
 
     let result = if auth == "password" {
         session

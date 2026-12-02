@@ -27,6 +27,7 @@ const props = defineProps<{
   table: string;
   databaseLabel?: string;
   driver: Driver;
+  flavor?: string;
   kind?: string;
   focusIndex?: string | null;
   focusColumn?: string | null;
@@ -527,6 +528,7 @@ async function confirmDrop() {
     :open="columnDialogOpen"
     :connection-id="connectionId"
     :driver="driver"
+    :flavor="flavor"
     :table="table"
     :column="editingColumn"
     @close="columnDialogOpen = false"
@@ -537,6 +539,7 @@ async function confirmDrop() {
     :open="indexDialogOpen"
     :connection-id="connectionId"
     :driver="driver"
+    :flavor="flavor"
     :table="table"
     :columns="structure?.columns ?? []"
     @close="indexDialogOpen = false"
@@ -547,6 +550,7 @@ async function confirmDrop() {
     :open="foreignKeyOpen"
     :table="table"
     :driver="driver"
+    :flavor="flavor"
     :columns="structure?.columns ?? []"
     :tables="availableTables"
     @close="foreignKeyOpen = false"

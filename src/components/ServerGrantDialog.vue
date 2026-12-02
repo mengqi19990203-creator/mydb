@@ -9,6 +9,7 @@ const props = defineProps<{
   open: boolean;
   connectionId: string;
   driver: Driver;
+  flavor?: string;
   user: ServerUser | null;
   database?: string | null;
   schema?: string | null;
@@ -66,7 +67,10 @@ const mysqlName = (name: string) => `\`${name.replaceAll("`", "``")}\``;
 const target = computed(() => {
   if (!props.user) return "";
   if (props.driver === "mysql") {
-    return `'${props.user.name.replaceAll("'", "''")}'@'${props.user.host.replaceAll("'", "''")}'`;
+    const name = `'${props.user.name.replaceAll("'", "''")}'`;
+    // OceanBase accounts are `user@tenant` and do not take a Host suffix.
+    if (props.flavor === "oceanbase") return name;
+    return `${name}@'${props.user.host.replaceAll("'", "''")}'`;
   }
   return quoteIdentifier(props.user.name, "postgres");
 });
@@ -178,7 +182,13 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown, true));
         <div>
           <h2>{{ action === "grant" ? "授权" : "回收权限" }}</h2>
           <p v-if="user">
-            {{ driver === "mysql" ? `${user.name}@${user.host}` : user.name }}
+            {{
+              driver === "mysql"
+                ? flavor === "oceanbase"
+                  ? user.name
+                  : `${user.name}@${user.host}`
+                : user.name
+            }}
           </p>
         </div>
         <button class="icon-button" title="关闭" @click="emit('close')">

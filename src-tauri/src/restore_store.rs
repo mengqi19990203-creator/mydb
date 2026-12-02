@@ -35,21 +35,12 @@ fn load(app: &AppHandle) -> Vec<RestoreRecord> {
 
 fn save(app: &AppHandle, restores: &[RestoreRecord]) -> Result<(), String> {
     let path = history_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
-    }
     let raw = serde_json::to_string_pretty(&HistoryFile {
         version: 1,
         restores: restores.to_vec(),
     })
     .map_err(|error| format!("序列化恢复历史失败: {error}"))?;
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, raw).map_err(|error| format!("写入恢复历史失败: {error}"))?;
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(&path);
-    }
-    fs::rename(&temp, &path).map_err(|error| format!("保存恢复历史失败: {error}"))
+    crate::settings::write_json_atomic(&path, &raw, "恢复历史")
 }
 
 pub(crate) fn load_records(app: &AppHandle) -> Vec<RestoreRecord> {

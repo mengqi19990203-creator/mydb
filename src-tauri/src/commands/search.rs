@@ -51,6 +51,31 @@ pub async fn search_scope_objects(
     let pattern = escape(query);
     let mut hits = Vec::new();
 
+    // Vendor-internal schemas are not user data; hide them from global object
+    // search the same way MySQL system schemas are hidden.
+    let mut excluded_schemas =
+        "'information_schema','mysql','performance_schema','sys'".to_string();
+    if config.flavor == "oceanbase" {
+        excluded_schemas.push_str(",'oceanbase','__recyclebin'");
+    } else if config.flavor == "tidb" {
+        excluded_schemas.push_str(",'metrics_schema','inspection_schema'");
+    }
+    // openGauss- and KingbaseES-derived kernels expose their catalogs as
+    // regular schemas that do not start with `pg_`.
+    let vendor_schemas = crate::db::postgres::vendor_system_schemas(&config.flavor);
+    let pg_schema_filter = if vendor_schemas.is_empty() {
+        "AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'".to_string()
+    } else {
+        let names = vendor_schemas
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND n.nspname NOT IN ({names})"
+        )
+    };
+
     if config.driver == "mysql" {
         let objects = driver
             .execute(
@@ -58,7 +83,7 @@ pub async fn search_scope_objects(
                     "SELECT table_schema, table_name, table_type \
                      FROM information_schema.tables \
                      WHERE table_name LIKE '%{pattern}%' \
-                       AND table_schema NOT IN ('information_schema','mysql','performance_schema','sys') \
+                       AND table_schema NOT IN ({excluded_schemas}) \
                      ORDER BY table_schema, table_name LIMIT 120"
                 ),
                 120,
@@ -79,53 +104,60 @@ pub async fn search_scope_objects(
                 owner: None,
             });
         }
-        let routines = driver
+        // Routines and columns are optional parts of the search; some
+        // compatible servers (e.g. OceanBase) do not expose every
+        // information_schema table. A failure here must not drop table hits.
+        if let Ok(routines) = driver
             .execute(
                 &format!(
                     "SELECT routine_schema, routine_name, routine_type \
                      FROM information_schema.routines \
                      WHERE routine_name LIKE '%{pattern}%' \
-                       AND routine_schema NOT IN ('information_schema','mysql','performance_schema','sys') \
+                       AND routine_schema NOT IN ({excluded_schemas}) \
                      LIMIT 60"
                 ),
                 60,
             )
-            .await?;
-        for row in 0..routines.rows.len() {
-            hits.push(ScopeSearchHit {
-                database: Some(cell(&routines, row, 0)),
-                schema: None,
-                name: cell(&routines, row, 1),
-                kind: if cell(&routines, row, 2).eq_ignore_ascii_case("PROCEDURE") {
-                    "procedure".to_string()
-                } else {
-                    "function".to_string()
-                },
-                column: None,
-                owner: None,
-            });
+            .await
+        {
+            for row in 0..routines.rows.len() {
+                hits.push(ScopeSearchHit {
+                    database: Some(cell(&routines, row, 0)),
+                    schema: None,
+                    name: cell(&routines, row, 1),
+                    kind: if cell(&routines, row, 2).eq_ignore_ascii_case("PROCEDURE") {
+                        "procedure".to_string()
+                    } else {
+                        "function".to_string()
+                    },
+                    column: None,
+                    owner: None,
+                });
+            }
         }
-        let columns = driver
+        if let Ok(columns) = driver
             .execute(
                 &format!(
                     "SELECT table_schema, table_name, column_name \
                      FROM information_schema.columns \
                      WHERE column_name LIKE '%{pattern}%' \
-                       AND table_schema NOT IN ('information_schema','mysql','performance_schema','sys') \
+                       AND table_schema NOT IN ({excluded_schemas}) \
                      ORDER BY table_schema, table_name, ordinal_position LIMIT 120"
                 ),
                 120,
             )
-            .await?;
-        for row in 0..columns.rows.len() {
-            hits.push(ScopeSearchHit {
-                database: Some(cell(&columns, row, 0)),
-                schema: None,
-                name: cell(&columns, row, 2),
-                kind: "column".to_string(),
-                column: Some(cell(&columns, row, 2)),
-                owner: Some(cell(&columns, row, 1)),
-            });
+            .await
+        {
+            for row in 0..columns.rows.len() {
+                hits.push(ScopeSearchHit {
+                    database: Some(cell(&columns, row, 0)),
+                    schema: None,
+                    name: cell(&columns, row, 2),
+                    kind: "column".to_string(),
+                    column: Some(cell(&columns, row, 2)),
+                    owner: Some(cell(&columns, row, 1)),
+                });
+            }
         }
     } else if config.driver == "postgres" {
         let objects = driver
@@ -134,7 +166,7 @@ pub async fn search_scope_objects(
                     "SELECT n.nspname, c.relname, c.relkind::text \
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                      WHERE c.relname ILIKE '%{pattern}%' \
-                       AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' \
+                       {pg_schema_filter} \
                      ORDER BY n.nspname, c.relname LIMIT 120"
                 ),
                 120,
@@ -156,18 +188,34 @@ pub async fn search_scope_objects(
                 owner: None,
             });
         }
-        let routines = driver
+        let routines = match driver
             .execute(
                 &format!(
                     "SELECT n.nspname, p.proname, p.prokind::text \
                      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
                      WHERE p.proname ILIKE '%{pattern}%' \
-                       AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' \
+                       {pg_schema_filter} \
                      LIMIT 60"
                 ),
                 60,
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            // PostgreSQL 11+ catalog; older compatible kernels lack prokind.
+            Err(_) => driver
+                .execute(
+                    &format!(
+                        "SELECT n.nspname, p.proname, 'f' AS prokind \
+                         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         WHERE p.proname ILIKE '%{pattern}%' \
+                           {pg_schema_filter} \
+                         LIMIT 60"
+                    ),
+                    60,
+                )
+                .await?,
+        };
         for row in 0..routines.rows.len() {
             hits.push(ScopeSearchHit {
                 database: None,
@@ -190,7 +238,7 @@ pub async fn search_scope_objects(
                      JOIN pg_class c ON c.oid = a.attrelid \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
                      WHERE a.attname ILIKE '%{pattern}%' AND a.attnum > 0 AND NOT a.attisdropped \
-                       AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' \
+                       {pg_schema_filter} \
                      ORDER BY n.nspname, c.relname, a.attnum LIMIT 120"
                 ),
                 120,

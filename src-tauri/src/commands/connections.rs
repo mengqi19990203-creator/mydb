@@ -2,8 +2,9 @@ use super::AppState;
 use super::close_connection_transactions;
 use super::query_window_uses_connection;
 use crate::db::{DatabaseDriver, MySqlDriver, PostgresDriver, SqliteDriver};
+use crate::flavor;
 use crate::keychain;
-use crate::models::{ConnectionConfig, ConnectionGroup, DatabaseObjects};
+use crate::models::{ConnectionConfig, ConnectionGroup, DatabaseObjects, TestConnectionInfo};
 use crate::ssh::SshTunnel;
 use crate::storage;
 use serde::Deserialize;
@@ -470,6 +471,31 @@ pub enum ConnectionInfoFormat {
     Cli,
 }
 
+/// JDBC scheme of the vendor's own driver. Engines whose driver is not
+/// shipped separately keep the protocol default (`jdbc:mysql` /
+/// `jdbc:postgresql`) because that is what their documentation uses.
+fn jdbc_scheme(driver: &str, flavor: &str) -> &'static str {
+    match (driver, flavor) {
+        ("mysql", "oceanbase") => "jdbc:oceanbase",
+        ("mysql", "mariadb") => "jdbc:mariadb",
+        ("postgres", "kingbase") => "jdbc:kingbase8",
+        ("postgres", "opengauss") => "jdbc:opengauss",
+        ("postgres", _) => "jdbc:postgresql",
+        (_, _) => "jdbc:mysql",
+    }
+}
+
+/// Command-line client for PostgreSQL-protocol engines that cannot
+/// authenticate with the stock `psql` (KingbaseES and openGauss use vendor
+/// auth plugins).
+fn pg_cli_tool(flavor: &str) -> &'static str {
+    match flavor {
+        "kingbase" => "ksql",
+        "opengauss" => "gsql",
+        _ => "psql",
+    }
+}
+
 #[tauri::command]
 pub async fn connection_info(
     app: AppHandle,
@@ -531,7 +557,9 @@ pub async fn connection_info(
     let database = if config.database.is_empty() {
         match config.driver.as_str() {
             "mysql" => "mysql".to_string(),
-            "postgres" => "postgres".to_string(),
+            "postgres" => flavor::default_database("postgres", &config.flavor)
+                .unwrap_or("postgres")
+                .to_string(),
             "mongodb" => "admin".to_string(),
             other => other.to_string(),
         }
@@ -541,6 +569,8 @@ pub async fn connection_info(
     let dsn_database = database.clone();
     let file = config.file.clone();
 
+    // OceanBase speaks the MySQL wire protocol, so the MySQL URL / DSN / CLI
+    // forms below stay valid for it (only JDBC has a dedicated scheme).
     let mut text = match format {
         ConnectionInfoFormat::HostPort => match config.driver.as_str() {
             "sqlite" => file.clone(),
@@ -597,10 +627,15 @@ pub async fn connection_info(
         }
         ConnectionInfoFormat::Jdbc => match config.driver.as_str() {
             "sqlite" => format!("jdbc:sqlite:{}", file),
-            "postgres" => format!("jdbc:postgresql://{}:{}/{}", host, port, database),
             "redis" => return Err("Redis 不支持 JDBC 连接串".to_string()),
             "mongodb" => return Err("MongoDB 不支持 JDBC 连接串".to_string()),
-            _ => format!("jdbc:mysql://{}:{}/{}", host, port, database),
+            driver => format!(
+                "{}://{}:{}/{}",
+                jdbc_scheme(driver, &config.flavor),
+                host,
+                port,
+                database
+            ),
         },
         ConnectionInfoFormat::Dsn => match config.driver.as_str() {
             "sqlite" => format!("Data Source={}", file),
@@ -618,8 +653,12 @@ pub async fn connection_info(
         ConnectionInfoFormat::Cli => match config.driver.as_str() {
             "sqlite" => format!("sqlite3 {}", file),
             "postgres" => format!(
-                "psql \"host={} port={} user={} dbname={}\"",
-                host, port, config.username, dsn_database
+                "{} \"host={} port={} user={} dbname={}\"",
+                pg_cli_tool(&config.flavor),
+                host,
+                port,
+                config.username,
+                dsn_database
             ),
             "redis" => format!(
                 "redis-cli{} -h {} -p {} -n {}",
@@ -1008,7 +1047,7 @@ pub async fn test_connection(
     mongo_uri_secret: Option<String>,
     ssh_password: Option<String>,
     ssh_key_passphrase: Option<String>,
-) -> Result<(), String> {
+) -> Result<TestConnectionInfo, String> {
     let mongo_uri_secret = if config.driver == "mongodb" && config.mongo_uri_mode {
         let secret = match mongo_uri_secret {
             Some(value) if !value.trim().is_empty() => Some(value),
@@ -1031,18 +1070,20 @@ pub async fn test_connection(
             return Err("数据库文件不存在".to_string());
         }
         let driver = SqliteDriver::connect(&config.file).await?;
-        return driver.test_connection().await;
+        driver.test_connection().await?;
+        return Ok(TestConnectionInfo::default());
     }
 
     if config.driver == "mongodb" && config.mongo_uri_mode {
-        return super::mongo::test_mongo_connection(
+        super::mongo::test_mongo_connection(
             &config,
             &config.host.clone(),
             config.port,
             None,
             mongo_uri_secret.as_deref(),
         )
-        .await;
+        .await?;
+        return Ok(TestConnectionInfo::default());
     }
 
     if config.driver == "redis" {
@@ -1055,7 +1096,8 @@ pub async fn test_connection(
         let result =
             crate::redis_client::test_connection(&config, &host, port, password.as_deref()).await;
         drop(tunnel);
-        return result;
+        result?;
+        return Ok(TestConnectionInfo::default());
     }
 
     let password = match password {
@@ -1075,17 +1117,82 @@ pub async fn test_connection(
         )
         .await;
         drop(tunnel);
-        return result;
+        result?;
+        return Ok(TestConnectionInfo::default());
     }
 
     if config.driver == "postgres" {
         let driver =
             PostgresDriver::connect(&config, &host, port, password.as_deref(), tunnel).await?;
-        return driver.test_connection().await;
+        driver.test_connection().await?;
+        let version = server_version(&driver, "SELECT version()").await;
+        return Ok(TestConnectionInfo {
+            flavor: detect_postgres_flavor(&driver, &version).await,
+            version,
+        });
     }
 
     let driver = MySqlDriver::connect(&config, &host, port, password.as_deref(), tunnel).await?;
-    driver.test_connection().await
+    driver.test_connection().await?;
+    let version = server_version(&driver, "SELECT VERSION()").await;
+    Ok(TestConnectionInfo {
+        flavor: detect_mysql_flavor(&driver, &version).await,
+        version,
+    })
+}
+
+/// MySQL-compatible vendors often report a plain numeric version and put the
+/// brand in `version_comment` or a vendor variable instead (GreatSQL, PolarDB,
+/// TDSQL, GoldenDB). Fall back to every version-related server variable.
+async fn detect_mysql_flavor(driver: &impl DatabaseDriver, version: &str) -> String {
+    let flavor = flavor::detect("mysql", version);
+    if !flavor.is_empty() {
+        return flavor;
+    }
+    let Ok(result) = driver.execute("SHOW VARIABLES LIKE '%version%'", 50).await else {
+        return String::new();
+    };
+    let text = result
+        .rows
+        .iter()
+        .flatten()
+        .map(cell_text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    flavor::detect("mysql", &text)
+}
+
+/// HighGo's `version()` may be a stock PostgreSQL string; its proprietary
+/// `kernel_version()` carries the brand and fails harmlessly elsewhere.
+async fn detect_postgres_flavor(driver: &impl DatabaseDriver, version: &str) -> String {
+    let flavor = flavor::detect("postgres", version);
+    if !flavor.is_empty() {
+        return flavor;
+    }
+    let kernel = server_version(driver, "SELECT kernel_version()").await;
+    flavor::detect("postgres", &kernel)
+}
+
+fn cell_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Best-effort version read used only for the test-connection summary; also
+/// drives protocol-flavor detection (OceanBase, TiDB, KingbaseES, …).
+async fn server_version(driver: &impl DatabaseDriver, sql: &str) -> String {
+    let Ok(result) = driver.execute(sql, 1).await else {
+        return String::new();
+    };
+    result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .map(cell_text)
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1272,6 +1379,8 @@ pub(crate) async fn driver_for(
 
 fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
     config.name = config.name.trim().to_string();
+    config.driver = config.driver.trim().to_string();
+    config.flavor = config.flavor.trim().to_string();
     config.group = config.group.trim().to_string();
     config.file = config.file.trim().to_string();
     config.host = config.host.trim().to_string();
@@ -1323,6 +1432,11 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
     if config.driver.trim().is_empty() {
         config.driver = "sqlite".to_string();
     }
+    // `flavor` refines a protocol-compatible driver (OceanBase / TiDB on
+    // MySQL, KingbaseES / openGauss on PostgreSQL, …).
+    if !flavor::accepts(&config.driver, &config.flavor) {
+        config.flavor.clear();
+    }
     if config.color.trim().is_empty() {
         config.color = "#58a6ff".to_string();
     }
@@ -1344,7 +1458,7 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
                 config.database = "mysql".to_string();
             }
             if config.port == 0 {
-                config.port = 3306;
+                config.port = flavor::default_port("mysql", &config.flavor).unwrap_or(3306);
             }
             if config.ssl_mode.is_empty() {
                 config.ssl_mode = "disabled".to_string();
@@ -1358,10 +1472,12 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
                 return Err("用户名不能为空".to_string());
             }
             if config.database.is_empty() {
-                config.database = "postgres".to_string();
+                config.database = flavor::default_database("postgres", &config.flavor)
+                    .unwrap_or("postgres")
+                    .to_string();
             }
             if config.port == 0 {
-                config.port = 5432;
+                config.port = flavor::default_port("postgres", &config.flavor).unwrap_or(5432);
             }
             if config.ssl_mode.is_empty() {
                 config.ssl_mode = "disabled".to_string();
@@ -1654,5 +1770,104 @@ mod uri_tests {
         assert!(validate_config(&mut empty).is_err());
         let mut long = uri_config(&format!("mongodb://host/{}", "x".repeat(2048)));
         assert!(validate_config(&mut long).is_err());
+    }
+
+    fn mysql_config(flavor: &str) -> ConnectionConfig {
+        ConnectionConfig {
+            name: "ob".to_string(),
+            driver: "mysql".to_string(),
+            flavor: flavor.to_string(),
+            host: "127.0.0.1".to_string(),
+            username: "root@test".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn oceanbase_flavor_defaults_to_port_2881() {
+        let mut config = mysql_config("oceanbase");
+        validate_config(&mut config).expect("valid");
+        assert_eq!(config.port, 2881);
+        assert_eq!(config.flavor, "oceanbase");
+        assert_eq!(config.database, "mysql");
+
+        let mut mysql = mysql_config("");
+        validate_config(&mut mysql).expect("valid");
+        assert_eq!(mysql.port, 3306);
+    }
+
+    #[test]
+    fn detects_flavors_from_the_server_version() {
+        assert_eq!(
+            flavor::detect("mysql", "5.7.25-OceanBase_CE-v4.3.0.0"),
+            "oceanbase"
+        );
+        assert_eq!(
+            flavor::detect("mysql", "5.7.25-OceanBase-v4.2.1.1"),
+            "oceanbase"
+        );
+        assert_eq!(flavor::detect("mysql", "8.0.11-TiDB-v7.5.0"), "tidb");
+        assert_eq!(flavor::detect("mysql", "8.0.36"), "");
+        assert_eq!(flavor::detect("mysql", "10.11.6-MariaDB"), "mariadb");
+        assert_eq!(flavor::detect("mysql", ""), "");
+        assert_eq!(
+            flavor::detect(
+                "postgres",
+                "PostgreSQL 14.5 (KingbaseES V009R001C001B0025)"
+            ),
+            "kingbase"
+        );
+    }
+
+    #[test]
+    fn flavor_must_match_the_driver_family() {
+        let mut unknown = mysql_config("nonsense");
+        validate_config(&mut unknown).expect("valid");
+        assert!(unknown.flavor.is_empty());
+
+        let mut tidb = mysql_config("tidb");
+        validate_config(&mut tidb).expect("valid");
+        assert_eq!(tidb.flavor, "tidb");
+        assert_eq!(tidb.port, 4000);
+
+        let mut postgres = mysql_config("oceanbase");
+        postgres.driver = "postgres".to_string();
+        validate_config(&mut postgres).expect("valid");
+        assert!(postgres.flavor.is_empty());
+        assert_eq!(postgres.port, 5432);
+    }
+
+    #[test]
+    fn connection_info_uses_vendor_jdbc_schemes_and_cli_tools() {
+        assert_eq!(jdbc_scheme("mysql", ""), "jdbc:mysql");
+        assert_eq!(jdbc_scheme("mysql", "tidb"), "jdbc:mysql");
+        assert_eq!(jdbc_scheme("mysql", "mariadb"), "jdbc:mariadb");
+        assert_eq!(jdbc_scheme("mysql", "oceanbase"), "jdbc:oceanbase");
+        assert_eq!(jdbc_scheme("postgres", ""), "jdbc:postgresql");
+        assert_eq!(jdbc_scheme("postgres", "highgo"), "jdbc:postgresql");
+        assert_eq!(jdbc_scheme("postgres", "kingbase"), "jdbc:kingbase8");
+        assert_eq!(jdbc_scheme("postgres", "opengauss"), "jdbc:opengauss");
+
+        assert_eq!(pg_cli_tool(""), "psql");
+        assert_eq!(pg_cli_tool("kingbase"), "ksql");
+        assert_eq!(pg_cli_tool("opengauss"), "gsql");
+        // Other PostgreSQL-protocol kernels authenticate through libpq.
+        assert_eq!(pg_cli_tool("gaussdb"), "psql");
+    }
+
+    #[test]
+    fn postgres_flavors_get_their_default_ports() {
+        let mut kingbase = mysql_config("kingbase");
+        kingbase.driver = "postgres".to_string();
+        validate_config(&mut kingbase).expect("valid");
+        assert_eq!(kingbase.flavor, "kingbase");
+        assert_eq!(kingbase.port, 54321);
+        // KingbaseES initializes a `test` database instead of `postgres`.
+        assert_eq!(kingbase.database, "test");
+
+        let mut highgo = mysql_config("highgo");
+        highgo.driver = "postgres".to_string();
+        validate_config(&mut highgo).expect("valid");
+        assert_eq!(highgo.database, "highgo");
     }
 }

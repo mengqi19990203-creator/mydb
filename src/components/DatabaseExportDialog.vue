@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
+import { engineLabel } from "../lib/driver";
 import type {
   DatabaseExportProgress,
   DatabaseExportSummary,
@@ -16,6 +17,7 @@ const props = defineProps<{
   open: boolean;
   connectionId: string;
   driver: Driver;
+  flavor?: string;
   scopeLabel: string;
   database?: string;
   schema?: string | null;
@@ -345,7 +347,7 @@ onBeforeUnmount(() => {
         <div>
           <h2 id="database-export-title">导出数据库 SQL</h2>
           <p>
-            {{ scopeLabel }} · 结构 + 数据逻辑导出，生成可执行 `.sql` 文件
+            {{ scopeLabel }} · {{ engineLabel(driver, flavor) }} · 结构 + 数据逻辑导出，生成可执行 `.sql` 文件
           </p>
         </div>
         <button

@@ -4,6 +4,7 @@ import ConfirmDialog from "./ConfirmDialog.vue";
 import Icon from "./Icon.vue";
 import ServerUsersPanel from "./ServerUsersPanel.vue";
 import * as api from "../lib/api";
+import { engineLabel } from "../lib/driver";
 import type {
   Driver,
   ServerOverview,
@@ -14,6 +15,7 @@ const props = defineProps<{
   open: boolean;
   connectionId: string;
   driver: Driver;
+  flavor?: string;
   scopeLabel: string;
   readOnly: boolean;
 }>();
@@ -163,7 +165,7 @@ onBeforeUnmount(() => {
       <header class="modal-header">
         <div>
           <h2 id="server-activity-title">服务器活动</h2>
-          <p>{{ scopeLabel }} · {{ driver === "mysql" ? "MySQL" : "PostgreSQL" }}</p>
+          <p>{{ scopeLabel }} · {{ engineLabel(driver, flavor) }}</p>
         </div>
         <button class="icon-button" title="关闭" @click="emit('close')">
           <Icon name="close" />
@@ -310,6 +312,7 @@ onBeforeUnmount(() => {
           ref="usersPanel"
           :connection-id="connectionId"
           :driver="driver"
+          :flavor="flavor"
           :read-only="readOnly"
           active
         />

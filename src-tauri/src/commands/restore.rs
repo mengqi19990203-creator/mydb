@@ -185,7 +185,7 @@ pub async fn preview_restore_source(
     match kind {
         "sql" => {
             let (text, bytes) = read_script(&path)?;
-            let statements = split_sql_script(&text)?;
+            let statements = split_sql_script(&text, &config.driver)?;
             if statements.is_empty() {
                 return Err("SQL 文件没有可执行语句".to_string());
             }
@@ -336,6 +336,7 @@ enum StatementSource {
     Nb3 {
         reader: Box<Nb3SqlReader>,
         pending: VecDeque<ScriptStatement>,
+        driver: String,
     },
 }
 
@@ -348,12 +349,16 @@ impl StatementSource {
                     *position += 1;
                     return Ok(statement);
                 }
-                Self::Nb3 { reader, pending } => {
+                Self::Nb3 {
+                    reader,
+                    pending,
+                    driver,
+                } => {
                     if let Some(statement) = pending.pop_front() {
                         return Ok(Some(statement));
                     }
                     match reader.next_statement()? {
-                        Some(chunk) => pending.extend(split_sql_script(&chunk)?),
+                        Some(chunk) => pending.extend(split_sql_script(&chunk, driver)?),
                         None => return Ok(None),
                     }
                 }
@@ -392,7 +397,7 @@ async fn run_statement_restore(
     let mut source = match kind {
         "sql" => {
             let (text, _) = read_script(path)?;
-            let statements = split_sql_script(&text)?;
+            let statements = split_sql_script(&text, &config.driver)?;
             if statements.is_empty() {
                 return Err("SQL 文件没有可执行语句".to_string());
             }
@@ -414,6 +419,7 @@ async fn run_statement_restore(
             StatementSource::Nb3 {
                 reader: Box::new(Nb3SqlReader::open(Path::new(path), None)?),
                 pending: VecDeque::new(),
+                driver: config.driver.clone(),
             }
         }
         _ => return Err("不支持的 SQL 恢复源".to_string()),
@@ -425,6 +431,13 @@ async fn run_statement_restore(
     save_record(app, &record);
 
     let mut warnings = Vec::new();
+    if kind == "nb3" && config.driver == "mysql" && config.flavor == "oceanbase" {
+        warnings.push(
+            "备份文件是 MySQL 格式，当前连接是 OceanBase（MySQL 模式）：\
+             排序规则、DDL 选项和存储引擎参数可能不兼容，建议先在测试库验证。"
+                .to_string(),
+        );
+    }
     let mut use_transaction = options.use_transaction;
     if use_transaction && start_index > 0 {
         use_transaction = false;

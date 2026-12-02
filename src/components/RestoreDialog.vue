@@ -2,9 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
+import { engineLabel } from "../lib/driver";
 import type {
   ConnectionConfig,
   Driver,
@@ -35,14 +36,6 @@ const KIND_LABELS: Record<string, string> = {
   nb3: "Navicat .nb3 备份",
   sqlite: "SQLite 数据库文件",
   "mongo-dump": "MongoDB 备份目录",
-};
-
-const DRIVER_LABELS: Record<string, string> = {
-  sqlite: "SQLite",
-  mysql: "MySQL",
-  postgres: "PostgreSQL",
-  mongodb: "MongoDB",
-  redis: "Redis",
 };
 
 const tab = ref<"restore" | "history">("restore");
@@ -154,9 +147,9 @@ function kindLabel(value: string | null | undefined): string {
   return KIND_LABELS[value] ?? value;
 }
 
-function driverLabel(value: string | null | undefined): string {
+function driverLabel(value: string | null | undefined, flavor?: string): string {
   if (!value) return "未知";
-  return DRIVER_LABELS[value] ?? value;
+  return engineLabel(value, flavor);
 }
 
 function newOperationId(): string {
@@ -432,7 +425,7 @@ async function runMongoDump() {
 async function openTarget(path: string | null) {
   if (!path) return;
   try {
-    await openPath(path);
+    await revealItemInDir(path);
   } catch (message) {
     error.value = String(message);
   }
@@ -515,11 +508,11 @@ onBeforeUnmount(() => {
                   :key="connection.id"
                   :value="connection.id"
                 >
-                  {{ connection.name }} · {{ driverLabel(connection.driver) }}
+                  {{ connection.name }} · {{ driverLabel(connection.driver, connection.flavor) }}
                 </option>
               </select>
               <small v-if="selectedConnection" class="restore-hint">
-                {{ driverLabel(selectedConnection.driver) }}
+                {{ driverLabel(selectedConnection.driver, selectedConnection.flavor) }}
                 <template v-if="selectedConnection.database">
                   · {{ selectedConnection.database }}
                 </template>

@@ -28,6 +28,16 @@ let keyCheckTimer = 0;
 
 const providerOptions = Object.keys(AI_PROVIDER_PRESETS) as AiProvider[];
 const needsKey = computed(() => settings.value.provider !== "ollama");
+const insecureBaseUrl = computed(() => {
+  const raw = settings.value.baseUrl.trim();
+  if (!/^http:\/\//i.test(raw)) return false;
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return !["localhost", "127.0.0.1", "::1", "[::1]"].includes(host);
+  } catch {
+    return false;
+  }
+});
 
 function clamp(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -281,6 +291,9 @@ onBeforeUnmount(() => window.clearTimeout(keyCheckTimer));
         </span>
       </label>
     </div>
+    <p v-if="insecureBaseUrl" class="data-message warning">
+      当前 Base URL 使用明文 HTTP，API Key、SQL 与数据库上下文会以明文在网络上传输。生产环境请改用 HTTPS；只有本机 Ollama 等回环地址可以继续使用 HTTP。
+    </p>
     <p class="hint">
       Key 按「供应商 + Base URL」分别保存在系统钥匙串 / 开发版本机凭据文件；从 0.13.0 升级后旧版单槽 Key 不会自动复用，需要为当前供应商重新填写一次。只发送当前 SQL、方言、库 / 模式与所选上下文，默认不发送结果行；AI 对话记录保存在本机 localStorage，可在对话框内清空。
     </p>

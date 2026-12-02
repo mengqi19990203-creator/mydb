@@ -11,6 +11,8 @@ export interface ConnectionConfig {
   id: string;
   name: string;
   driver: Driver;
+  /** Driver flavor: `oceanbase` reuses the MySQL driver in MySQL mode. */
+  flavor?: string;
   group: string;
   color: string;
   file: string;
@@ -39,6 +41,12 @@ export interface ConnectionConfig {
   hasMongoUriSecret?: boolean;
   hasSshPassword: boolean;
   hasSshKeyPassphrase: boolean;
+}
+
+/** Result of `test_connection`; empty for drivers that cannot report it. */
+export interface TestConnectionInfo {
+  flavor: string;
+  version: string;
 }
 
 export interface ConnectionGroupInfo {
@@ -190,6 +198,7 @@ export interface CancelQueryResult {
 
 export interface ExplainResult {
   driver: Driver;
+  flavor: string;
   statement: string;
   explainSql: string;
   format: "json" | "table" | "text";
@@ -858,6 +867,7 @@ export interface TransferResult {
   tables: number;
   rows: number;
   failures: TransferFailure[];
+  warnings: string[];
   cancelled: boolean;
 }
 
@@ -905,6 +915,7 @@ export interface SchemaDiff {
   onlyTargetCount: number;
   tables: SchemaTableDiff[];
   sql: string;
+  warnings: string[];
 }
 
 export interface RowChange {

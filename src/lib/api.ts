@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { loadCsvFormulaGuard } from "./csv-safety";
 import type {
   BackupJob,
   BackupRun,
@@ -75,6 +76,7 @@ import type {
   TableRows,
   TableSort,
   TableStructure,
+  TestConnectionInfo,
   TransferOptions,
   TransferResult,
   TransferTable,
@@ -183,7 +185,7 @@ export function testConnection(
   mongoUriSecret?: string,
   sshPassword?: string,
   sshKeyPassphrase?: string,
-): Promise<void> {
+): Promise<TestConnectionInfo> {
   return invoke("test_connection", {
     config,
     password: password ?? null,
@@ -835,6 +837,7 @@ export function exportObject(
   limit: number | null,
   withHeader: boolean,
   operationId: string,
+  formulaGuard: boolean = loadCsvFormulaGuard(),
 ): Promise<number> {
   return invoke("export_object", {
     connectionId,
@@ -845,6 +848,7 @@ export function exportObject(
     limit,
     withHeader,
     operationId,
+    formulaGuard,
   });
 }
 
@@ -1111,6 +1115,8 @@ export interface TableExportRowsRequest {
   /// When set, export only these columns (current visible columns).
   columns: string[] | null;
   operationId: string;
+  /// Prefix spreadsheet formula triggers in CSV text (defaults to the user setting).
+  formulaGuard?: boolean;
 }
 
 export function exportTableRows(
@@ -1128,6 +1134,7 @@ export function exportTableRows(
     targetTable: request.targetTable,
     columns: request.columns,
     operationId: request.operationId,
+    formulaGuard: request.formulaGuard ?? loadCsvFormulaGuard(),
   });
 }
 

@@ -1,3 +1,4 @@
+import { guardFormulaText, loadCsvFormulaGuard } from "./csv-safety";
 import { quoteIdentifier, sqlLiteral } from "./sql-literal";
 import type { Driver } from "./types";
 
@@ -27,8 +28,8 @@ function cellText(value: unknown): string {
   return String(value);
 }
 
-function csvField(value: unknown): string {
-  const text = cellText(value);
+function csvField(value: unknown, formulaGuard: boolean): string {
+  const text = guardFormulaText(cellText(value), value, formulaGuard);
   return /[",\r\n]/.test(text) || /^\s|\s$/.test(text)
     ? `"${text.replaceAll('"', '""')}"`
     : text;
@@ -39,10 +40,20 @@ export function rowsToCsv(
   columns: readonly string[],
   withHeader: boolean,
 ): string {
+  const formulaGuard = loadCsvFormulaGuard();
   const lines: string[] = [];
-  if (withHeader) lines.push(columns.map(csvField).join(","));
+  if (withHeader) {
+    lines.push(
+      columns.map((column) => csvField(column, formulaGuard)).join(","),
+    );
+  }
   for (const row of rows) {
-    lines.push(row.slice(0, columns.length).map(csvField).join(","));
+    lines.push(
+      row
+        .slice(0, columns.length)
+        .map((value) => csvField(value, formulaGuard))
+        .join(","),
+    );
   }
   return lines.join("\n");
 }

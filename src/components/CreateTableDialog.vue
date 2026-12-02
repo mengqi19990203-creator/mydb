@@ -9,12 +9,14 @@ import {
   type AiTableDraft,
 } from "../lib/ai-schema";
 import { writeClipboard } from "../lib/clipboard";
+import { engineLabel } from "../lib/driver";
 import type { Driver, TableInfo } from "../lib/types";
 
 const props = defineProps<{
   open: boolean;
   connectionId: string;
   driver: Driver;
+  flavor?: string;
 }>();
 
 const emit = defineEmits<{
@@ -802,15 +804,7 @@ async function execute() {
       <header class="modal-header">
         <div>
           <h2 id="create-table-title">新建表</h2>
-          <p>
-            {{
-              driver === "mysql"
-                ? "MySQL / MariaDB"
-                : driver === "postgres"
-                  ? "PostgreSQL"
-                  : "SQLite"
-            }}
-          </p>
+          <p>{{ engineLabel(driver, flavor) }}</p>
         </div>
         <button class="icon-button" title="关闭" @click="emit('close')">
           <Icon name="close" />

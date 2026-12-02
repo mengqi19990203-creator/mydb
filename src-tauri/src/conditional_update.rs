@@ -56,8 +56,13 @@ pub fn validate_where(driver: &str, where_clause: &str) -> Result<String, String
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'\'' => index = skip_quoted(bytes, index, b'\'', driver == "mysql")?,
-            b'"' => index = skip_quoted(bytes, index, b'"', false)?,
+            b'\'' => {
+                // PostgreSQL only enables backslash escapes inside E'...'.
+                let escapes = driver == "mysql"
+                    || (driver == "postgres" && crate::db::is_e_string(text, index));
+                index = skip_quoted(bytes, index, b'\'', escapes)?;
+            }
+            b'"' => index = skip_quoted(bytes, index, b'"', driver == "mysql")?,
             b'`' => index = skip_quoted(bytes, index, b'`', false)?,
             b'-' if bytes.get(index + 1) == Some(&b'-') => {
                 return Err("WHERE 条件不能包含 -- 注释".to_string());
@@ -246,6 +251,20 @@ mod tests {
             "name = 'O\\'Reilly'"
         );
         assert!(validate_where("postgres", "name = 'O\\'Reilly'").is_err());
+    }
+
+    #[test]
+    fn accepts_dialect_specific_escapes() {
+        assert_eq!(
+            validate_where("postgres", "name = E'O\\'Reilly'").expect("pg e-string"),
+            "name = E'O\\'Reilly'"
+        );
+        assert_eq!(
+            validate_where("mysql", "name = \"O\\\"Reilly\"").expect("mysql double quote"),
+            "name = \"O\\\"Reilly\""
+        );
+        // SQLite has no backslash escapes in double-quoted identifiers.
+        assert!(validate_where("sqlite", "name = \"O\\\"Reilly\"").is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@ import type {
   HistoryEntry,
   TableInfo,
 } from "../lib/types";
+import { driverLabel } from "../lib/driver";
 
 type ConnectionStatus =
   | "idle"
@@ -197,7 +198,7 @@ function formatHistoryTime(value: string): string {
         <div class="start-note">
           <span class="start-note-label">支持驱动</span>
           <span class="start-note-value">
-            SQLite、MySQL / MariaDB、PostgreSQL 与 Redis。
+            SQLite、MySQL / MariaDB、PostgreSQL、MongoDB、Redis 与 OceanBase（MySQL 模式）。
           </span>
         </div>
       </div>
@@ -314,7 +315,7 @@ function formatHistoryTime(value: string): string {
                 当前连接
               </h3>
               <span v-if="selected" class="start-section-count">
-                {{ selected.driver }}
+                {{ driverLabel(selected.driver, selected.flavor) }}
               </span>
             </header>
 

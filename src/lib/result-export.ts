@@ -1,4 +1,5 @@
 import type { Driver } from "./types";
+import { guardFormulaText, loadCsvFormulaGuard } from "./csv-safety";
 import { qualifiedIdentifier, quoteIdentifier, sqlLiteral } from "./sql-literal";
 
 export type ResultExportFormat = "csv" | "json" | "markdown" | "sql" | "xlsx";
@@ -48,8 +49,8 @@ function displayValue(value: unknown): string {
   return String(value);
 }
 
-function csvValue(value: unknown): string {
-  const text = displayValue(value);
+function csvValue(value: unknown, formulaGuard: boolean): string {
+  const text = guardFormulaText(displayValue(value), value, formulaGuard);
   if (/[",\r\n]/.test(text) || /^\s|\s$/.test(text)) {
     return `"${text.replaceAll('"', '""')}"`;
   }
@@ -60,12 +61,19 @@ export function buildCsv(
   snapshot: ResultExportSnapshot,
   withHeader: boolean,
 ): string {
+  const formulaGuard = loadCsvFormulaGuard();
   const lines: string[] = [];
   if (withHeader) {
-    lines.push(snapshot.columns.map(csvValue).join(","));
+    lines.push(
+      snapshot.columns
+        .map((column) => csvValue(column, formulaGuard))
+        .join(","),
+    );
   }
   for (const row of snapshot.rows) {
-    lines.push(row.map(csvValue).join(","));
+    lines.push(
+      row.map((value) => csvValue(value, formulaGuard)).join(","),
+    );
   }
   return lines.join("\n");
 }

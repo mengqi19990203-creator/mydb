@@ -4,8 +4,9 @@ pub struct ScriptStatement {
     pub line: usize,
 }
 
-pub fn split_sql_script(input: &str) -> Result<Vec<ScriptStatement>, String> {
+pub fn split_sql_script(input: &str, driver: &str) -> Result<Vec<ScriptStatement>, String> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mysql = driver == "mysql";
     let bytes = input.as_bytes();
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -49,8 +50,12 @@ pub fn split_sql_script(input: &str) -> Result<Vec<ScriptStatement>, String> {
                 .unwrap_or(input.len());
             let rest = &input[index..line_end];
             let trimmed = rest.trim_start();
-            if trimmed.len() >= 9
-                && trimmed[..9].eq_ignore_ascii_case("DELIMITER")
+            // Compare bytes: slicing `trimmed[..9]` panics when the ninth byte
+            // lands inside a multi-byte character, e.g. a comment that starts
+            // with Chinese text.
+            let trimmed_bytes = trimmed.as_bytes();
+            if trimmed_bytes.len() >= 9
+                && trimmed_bytes[..9].eq_ignore_ascii_case(b"DELIMITER")
                 && (trimmed.len() == 9
                     || trimmed[9..]
                         .chars()
@@ -80,7 +85,10 @@ pub fn split_sql_script(input: &str) -> Result<Vec<ScriptStatement>, String> {
             line_has_content = true;
         }
 
-        if byte == b'-' && bytes.get(index + 1) == Some(&b'-') {
+        if byte == b'-'
+            && bytes.get(index + 1) == Some(&b'-')
+            && (!mysql || super::mysql_dash_comment(bytes, index + 2))
+        {
             let end = input[index..]
                 .find('\n')
                 .map(|offset| index + offset)
@@ -89,7 +97,7 @@ pub fn split_sql_script(input: &str) -> Result<Vec<ScriptStatement>, String> {
             index = end;
             continue;
         }
-        if byte == b'#' {
+        if byte == b'#' && mysql {
             let end = input[index..]
                 .find('\n')
                 .map(|offset| index + offset)
@@ -134,8 +142,14 @@ pub fn split_sql_script(input: &str) -> Result<Vec<ScriptStatement>, String> {
         }
 
         if matches!(byte, b'\'' | b'"' | b'`') {
-            let end =
-                skip_quoted(input, index, byte).ok_or_else(|| format!("第 {line} 行引号未闭合"))?;
+            // Backslash escapes are MySQL-only; PostgreSQL uses them only in
+            // E'...' strings, and SQLite/PG identifiers never use them.
+            let escapes = (mysql && byte != b'`')
+                || (driver == "postgres"
+                    && byte == b'\''
+                    && super::is_e_string(input, index));
+            let end = skip_quoted(input, index, byte, escapes)
+                .ok_or_else(|| format!("第 {line} 行引号未闭合"))?;
             if !started {
                 statement_line = line;
                 started = true;
@@ -254,11 +268,11 @@ fn read_word_end(input: &str, start: usize) -> usize {
     index
 }
 
-fn skip_quoted(input: &str, start: usize, quote: u8) -> Option<usize> {
+fn skip_quoted(input: &str, start: usize, quote: u8, backslash_escapes: bool) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut index = start + 1;
     while index < bytes.len() {
-        if bytes[index] == b'\\' && quote != b'`' {
+        if backslash_escapes && bytes[index] == b'\\' {
             index += 2;
             continue;
         }
@@ -303,8 +317,9 @@ mod tests {
 
     #[test]
     fn splits_basic_statements_and_tracks_lines() {
-        let statements = split_sql_script("-- setup\nSELECT 1;\n\nSELECT ';\n' AS semi;\nSELECT 3")
-            .expect("split");
+        let statements =
+            split_sql_script("-- setup\nSELECT 1;\n\nSELECT ';\n' AS semi;\nSELECT 3", "postgres")
+                .expect("split");
         assert_eq!(statements.len(), 3);
         assert_eq!(statements[0].line, 2);
         assert_eq!(statements[1].sql, "SELECT ';\n' AS semi");
@@ -315,6 +330,7 @@ mod tests {
     fn skips_comments_and_bracket_identifiers() {
         let statements = split_sql_script(
             "# mysql comment\nCREATE TABLE [a;b] (id INTEGER);\n/* block ; */ SELECT 1;",
+            "mysql",
         )
         .expect("split");
         assert_eq!(statements.len(), 2);
@@ -326,6 +342,7 @@ mod tests {
     fn handles_postgres_dollar_quotes() {
         let statements = split_sql_script(
             "CREATE FUNCTION f() RETURNS void AS $body$\nBEGIN\n  PERFORM 1;\nEND;\n$body$ LANGUAGE plpgsql;\nDO $$ BEGIN NULL; END $$;",
+            "postgres",
         )
         .expect("split");
         assert_eq!(statements.len(), 2);
@@ -337,6 +354,7 @@ mod tests {
     fn handles_mysql_delimiter_directives() {
         let statements = split_sql_script(
             "DELIMITER $$\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT 2;\nEND$$\nDELIMITER ;\nSELECT 3;",
+            "mysql",
         )
         .expect("split");
         assert_eq!(statements.len(), 2);
@@ -348,6 +366,7 @@ mod tests {
     fn keeps_sqlite_trigger_bodies_together() {
         let statements = split_sql_script(
             "CREATE TRIGGER t AFTER INSERT ON x\nBEGIN\n  UPDATE x SET a = CASE WHEN b THEN 1 ELSE 2 END WHERE id = new.id;\n  INSERT INTO log VALUES (new.id);\nEND;\nSELECT 1;",
+            "sqlite",
         )
         .expect("split");
         assert_eq!(statements.len(), 2);
@@ -356,10 +375,46 @@ mod tests {
     }
 
     #[test]
+    fn tolerates_multibyte_lines_at_statement_start() {
+        // The ninth byte falls inside the Chinese character `删`; the
+        // DELIMITER prefix check must not slice through a char boundary.
+        let statements = split_sql_script("/*逻辑删除*/\nSELECT 1;", "sqlite").expect("split");
+        assert_eq!(statements.len(), 1);
+        assert!(statements[0].sql.contains("SELECT 1"));
+
+        // `#` plus three Chinese characters: the ninth byte is inside `删`.
+        let statements = split_sql_script("#逻辑删除说明\nSELECT 2;", "mysql").expect("split");
+        assert_eq!(statements.len(), 1);
+    }
+
+    #[test]
     fn rejects_unterminated_constructs_and_meta_commands() {
-        assert!(split_sql_script("SELECT 'x").is_err());
-        assert!(split_sql_script("SELECT $body$ x").is_err());
-        assert!(split_sql_script("\\copy t from 'x'").is_err());
-        assert!(split_sql_script("DELIMITER").is_err());
+        assert!(split_sql_script("SELECT 'x", "postgres").is_err());
+        assert!(split_sql_script("SELECT $body$ x", "postgres").is_err());
+        assert!(split_sql_script("\\copy t from 'x'", "postgres").is_err());
+        assert!(split_sql_script("DELIMITER", "mysql").is_err());
+    }
+
+    #[test]
+    fn follows_dialect_comment_and_escape_rules() {
+        // Standard-conforming PostgreSQL strings keep the backslash literal,
+        // so the closing quote still terminates the statement.
+        let statements =
+            split_sql_script("INSERT INTO t VALUES ('C:\\');\nSELECT 1;", "postgres")
+                .expect("split");
+        assert_eq!(statements.len(), 2);
+
+        // `#` is an operator outside MySQL; it must not swallow the semicolon.
+        let statements = split_sql_script("SELECT 17#5;\nSELECT 2;", "postgres").expect("split");
+        assert_eq!(statements.len(), 2);
+
+        // E'...' strings do use backslash escapes.
+        let statements =
+            split_sql_script("INSERT INTO t VALUES (E'it\\'s');", "postgres").expect("split");
+        assert_eq!(statements.len(), 1);
+
+        // MySQL only treats `--` as a comment when whitespace follows it.
+        let statements = split_sql_script("SELECT 1--2;\nSELECT 3;", "mysql").expect("split");
+        assert_eq!(statements.len(), 2);
     }
 }

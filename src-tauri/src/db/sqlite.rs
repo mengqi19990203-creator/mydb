@@ -44,7 +44,7 @@ async fn execute_on_connection(
         return Err("SQL 不能为空".to_string());
     }
 
-    if is_read_query(sql) {
+    if is_read_query("sqlite", sql) {
         // The user explicitly supplied this SQL in the editor, like any database client.
         let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .fetch_all(&mut *connection)

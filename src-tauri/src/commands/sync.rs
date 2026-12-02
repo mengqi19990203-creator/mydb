@@ -4,7 +4,8 @@ use super::{
 use crate::db::DatabaseDriver;
 use crate::db::driver::rename_ddl_object;
 use crate::models::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, SchemaApplyProgress, SchemaApplyResult,
+    ColumnInfo, ConnectionConfig, ForeignKeyInfo, IndexInfo, SchemaApplyProgress,
+    SchemaApplyResult,
 };
 use crate::storage;
 use serde::Serialize;
@@ -56,6 +57,7 @@ pub struct SchemaDiff {
     pub only_target_count: usize,
     pub tables: Vec<SchemaTableDiff>,
     pub sql: String,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -225,15 +227,19 @@ pub async fn compare_schemas(
                 Some(target_table_name),
             ),
         };
-        return Ok(assemble_diff(
+        let mut diff = assemble_diff(
             &source.label,
             &target.label,
             &source.driver,
             vec![table_diff],
-        ));
+        );
+        attach_flavor_warning(&mut diff, source_config, target_config);
+        return Ok(diff);
     }
 
-    Ok(diff_snapshots(&source, &target, options))
+    let mut diff = diff_snapshots(&source, &target, options);
+    attach_flavor_warning(&mut diff, source_config, target_config);
+    Ok(diff)
 }
 
 #[tauri::command]
@@ -571,6 +577,21 @@ pub(crate) fn assemble_diff(
         only_target_count,
         tables,
         sql: script,
+        warnings: Vec::new(),
+    }
+}
+
+/// Flag MySQL ↔ OceanBase comparisons: same protocol, different kernel.
+fn attach_flavor_warning(
+    diff: &mut SchemaDiff,
+    source: &ConnectionConfig,
+    target: &ConnectionConfig,
+) {
+    if let Some(warning) =
+        super::flavor_warning(&source.driver, &source.flavor, &target.driver, &target.flavor)
+    {
+        diff.sql = format!("-- {warning}\n{}", diff.sql);
+        diff.warnings.push(warning);
     }
 }
 

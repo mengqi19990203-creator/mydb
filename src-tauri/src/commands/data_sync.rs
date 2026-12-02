@@ -195,7 +195,7 @@ pub async fn compare_table_data(
         total: target_rows.total,
     };
 
-    build_data_diff(
+    let mut diff = build_data_diff(
         &source_label,
         &target_label,
         &source_table,
@@ -203,7 +203,17 @@ pub async fn compare_table_data(
         &source_config.driver,
         &source,
         &target,
-    )
+    )?;
+    // MySQL and OceanBase share a protocol but not every type / function.
+    if let Some(warning) = super::flavor_warning(
+        &source_config.driver,
+        &source_config.flavor,
+        &target_config.driver,
+        &target_config.flavor,
+    ) {
+        diff.warnings.push(warning);
+    }
+    Ok(diff)
 }
 
 #[tauri::command]

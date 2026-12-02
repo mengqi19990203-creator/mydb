@@ -1,8 +1,10 @@
 mod backup_store;
 mod commands;
 mod conditional_update;
+mod csv_guard;
 mod database_search;
 mod db;
+mod flavor;
 mod history;
 mod keychain;
 mod models;

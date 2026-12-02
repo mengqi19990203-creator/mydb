@@ -2,10 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDirectory } from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
+import { driverLabel } from "../lib/driver";
 import type {
   BackupJob,
   BackupRun,
@@ -289,7 +290,7 @@ async function skipMissed() {
 
 async function openDirectoryOf(job: BackupJob) {
   try {
-    await openPath(job.outputDir);
+    await revealItemInDir(job.outputDir);
   } catch (reason) {
     error.value = String(reason);
   }
@@ -573,7 +574,7 @@ onBeforeUnmount(() => {
                   <button
                     class="button ghost compact"
                     :disabled="!run.path"
-                    @click="openPath(run.path)"
+                    @click="revealItemInDir(run.path)"
                   >
                     打开位置
                   </button>
@@ -619,7 +620,7 @@ onBeforeUnmount(() => {
                   :key="connection.id"
                   :value="connection.id"
                 >
-                  {{ connection.name }}（{{ connection.driver }}）
+                  {{ connection.name }}（{{ driverLabel(connection.driver, connection.flavor) }}）
                 </option>
               </select>
             </label>

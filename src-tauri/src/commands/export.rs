@@ -318,18 +318,8 @@ async fn export_table_data(
 }
 
 
-fn export_text(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::Bool(flag) => flag.to_string(),
-        serde_json::Value::Number(number) => number.to_string(),
-        serde_json::Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn export_csv_field(value: &serde_json::Value) -> String {
-    let text = export_text(value);
+fn export_csv_field(value: &serde_json::Value, formula_guard: bool) -> String {
+    let text = crate::csv_guard::csv_text(value, formula_guard);
     if text.contains([',', '"', '\r', '\n']) || text.starts_with(' ') || text.ends_with(' ') {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
@@ -404,6 +394,7 @@ pub async fn export_table_rows(
     target_table: Option<String>,
     columns: Option<Vec<String>>,
     operation_id: Option<String>,
+    formula_guard: Option<bool>,
 ) -> Result<u64, String> {
     if table.trim().is_empty() {
         return Err("表名不能为空".to_string());
@@ -411,6 +402,7 @@ pub async fn export_table_rows(
     if !matches!(format.as_str(), "csv" | "json" | "sql" | "xlsx") {
         return Err(format!("不支持的导出格式: {format}"));
     }
+    let formula_guard = formula_guard.unwrap_or(true);
     let driver = driver_for(&app, &state, &connection_id).await?;
     let driver_kind = storage::load_connections(&app)?
         .into_iter()
@@ -511,7 +503,7 @@ pub async fn export_table_rows(
                     .map(|column| {
                         serde_json::Value::String(column.clone())
                     })
-                    .map(|value| export_csv_field(&value))
+                    .map(|value| export_csv_field(&value, formula_guard))
                     .collect::<Vec<_>>()
                     .join(",")
                     + "\n";
@@ -543,7 +535,7 @@ pub async fn export_table_rows(
                             "csv" => {
                                 let line = row
                                     .iter()
-                                    .map(export_csv_field)
+                                    .map(|value| export_csv_field(value, formula_guard))
                                     .collect::<Vec<_>>()
                                     .join(",")
                                     + "\n";

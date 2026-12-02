@@ -140,6 +140,30 @@ pub fn query_window_uses_connection(state: &AppState, connection_id: &str) -> bo
         .unwrap_or(false)
 }
 
+/// Display name for a connection's engine, including protocol-compatible
+/// flavors such as OceanBase or KingbaseES.
+pub(crate) fn engine_label(driver: &str, flavor: &str) -> String {
+    crate::flavor::label(driver, flavor)
+}
+
+/// Warn when two connections share a driver but not a flavor (MySQL ↔ OceanBase).
+pub(crate) fn flavor_warning(
+    source_driver: &str,
+    source_flavor: &str,
+    target_driver: &str,
+    target_flavor: &str,
+) -> Option<String> {
+    if source_driver == target_driver && source_flavor != target_flavor {
+        Some(format!(
+            "源连接是 {}，目标是 {}：两者协议相同但内核不同，DDL、排序规则和函数支持可能有差异，请先审查再执行。",
+            engine_label(source_driver, source_flavor),
+            engine_label(target_driver, target_flavor),
+        ))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

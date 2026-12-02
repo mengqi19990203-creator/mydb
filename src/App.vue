@@ -108,6 +108,7 @@ import {
   type HomeObjectItem,
   type RecentObjectEntry,
 } from "./lib/home-workspace";
+import { driverLabel } from "./lib/driver";
 import { hasSqlContent, splitSqlStatements } from "./lib/sql-statements";
 import {
   defaultParameterValue,
@@ -608,6 +609,7 @@ const serverActivityOpen = ref(false);
 const databaseExportScope = ref<{
   connectionId: string;
   driver: Driver;
+  flavor: string;
   scopeLabel: string;
   database?: string;
   schema?: string | null;
@@ -1755,6 +1757,10 @@ function driverForConnection(connectionId: string | null): Driver {
   return connectionFor(connectionId)?.driver ?? "sqlite";
 }
 
+function flavorForConnection(connectionId: string | null): string {
+  return connectionFor(connectionId)?.flavor ?? "";
+}
+
 const activeTableScopeLabel = computed(() =>
   activeTableTab.value ? scopeLabelFor(activeTableTab.value) : "",
 );
@@ -2197,6 +2203,7 @@ const filteredGroups = computed<ConnectionGroup[]>(() => {
         [
           connection.name,
           connection.driver,
+          driverLabel(connection.driver, connection.flavor),
           connection.group,
           connectionTarget(connection),
         ]
@@ -5007,6 +5014,7 @@ async function openDatabaseExportAt(scope?: {
   databaseExportScope.value = {
     connectionId: connection.id,
     driver: connection.driver,
+    flavor: connection.flavor ?? "",
     scopeLabel:
       connection.driver === "sqlite"
         ? "main"
@@ -9470,7 +9478,7 @@ onBeforeUnmount(() => {
       >
         <span class="connection-chip-head">
           <span class="titlebar-connection">{{ selected.name }}</span>
-          <span class="driver-badge">{{ selected.driver }}</span>
+          <span class="driver-badge">{{ driverLabel(selected.driver, selected.flavor) }}</span>
         </span>
         <span class="connection-chip-meta">
           <span v-if="connectionChipScope" class="connection-chip-scope">
@@ -9684,7 +9692,7 @@ onBeforeUnmount(() => {
                   class="connection-color"
                   :style="{ background: connection.color }"
                 ></span>
-                <span class="db-icon"><DriverIcon :driver="connection.driver" :size="18" /></span>
+                <span class="db-icon"><DriverIcon :driver="connection.driver" :flavor="connection.flavor" :size="18" /></span>
                 <span class="connection-meta">
                   <span class="connection-name-row">
                     <span class="connection-name" :title="connection.name">{{ connection.name }}</span>
@@ -9705,7 +9713,7 @@ onBeforeUnmount(() => {
                     ></span>
                   </span>
                   <span class="connection-sub">
-                    {{ connection.driver }} · {{ connectionTarget(connection) }}
+                    {{ driverLabel(connection.driver, connection.flavor) }} · {{ connectionTarget(connection) }}
                   </span>
                 </span>
                 <span class="connection-actions">
@@ -10139,6 +10147,7 @@ onBeforeUnmount(() => {
               ref="objectBrowserRef"
               :connection-id="selectedId ?? ''"
               :driver="selected?.driver ?? 'sqlite'"
+              :flavor="selected?.flavor ?? ''"
               :tables="tables"
               :databases="databases"
               :active-database="activeDatabase"
@@ -10361,6 +10370,7 @@ onBeforeUnmount(() => {
                 v-else
                 :connection-id="tab.connectionId ?? ''"
                 :driver="driverForConnection(tab.connectionId)"
+                :flavor="flavorForConnection(tab.connectionId)"
                 :read-only="Boolean(connectionFor(tab.connectionId)?.readOnly)"
                 :kind="tab.table.kind"
                 :table="tab.table.name"
@@ -10560,6 +10570,7 @@ onBeforeUnmount(() => {
                     :key="`split-structure-${splitView.table.id}`"
                     :connection-id="splitView.table.connectionId ?? ''"
                     :driver="driverForConnection(splitView.table.connectionId)"
+                    :flavor="flavorForConnection(splitView.table.connectionId)"
                     :read-only="true"
                     :kind="splitView.table.table.kind"
                     :table="splitView.table.table.name"
@@ -10752,7 +10763,7 @@ onBeforeUnmount(() => {
         </p>
         <p class="about-desc">轻量、跨平台的数据库客户端</p>
         <p class="about-tech">
-          Tauri 2 · Rust · Vue 3 · SQLite / MySQL / PostgreSQL / Redis
+          Tauri 2 · Rust · Vue 3 · SQLite / MySQL / PostgreSQL / MongoDB / Redis / OceanBase
         </p>
         <div class="confirm-actions">
           <button class="button ghost" @click="openProjectRepo">
@@ -11062,6 +11073,7 @@ onBeforeUnmount(() => {
       :open="createOpen"
       :connection-id="selectedId ?? ''"
       :driver="selected?.driver ?? 'sqlite'"
+      :flavor="selected?.flavor ?? ''"
       @close="createOpen = false"
       @created="handleTableCreated"
     />
@@ -11071,6 +11083,7 @@ onBeforeUnmount(() => {
       :open="createObjectOpen"
       :connection-id="selectedId ?? ''"
       :driver="selected?.driver ?? 'sqlite'"
+      :flavor="selected?.flavor ?? ''"
       :kind="createObjectKind"
       :scope-label="connectionChipScope || selected.name"
       :tables="tables"
@@ -11187,6 +11200,7 @@ onBeforeUnmount(() => {
       :open="databaseExportOpen"
       :connection-id="databaseExportScope.connectionId"
       :driver="databaseExportScope.driver"
+      :flavor="databaseExportScope.flavor"
       :scope-label="databaseExportScope.scopeLabel"
       :database="databaseExportScope.database"
       :schema="databaseExportScope.schema"
@@ -11290,6 +11304,7 @@ onBeforeUnmount(() => {
       ref="createNamespaceRef"
       :open="createNamespaceOpen"
       :driver="selected.driver === 'mysql' ? 'mysql' : 'postgres'"
+      :flavor="selected.flavor ?? ''"
       :mode="createNamespaceMode"
       @close="createNamespaceOpen = false"
       @confirm="handleCreateNamespace"
@@ -11340,6 +11355,7 @@ onBeforeUnmount(() => {
       :open="serverActivityOpen"
       :connection-id="selectedId ?? ''"
       :driver="selected?.driver ?? 'sqlite'"
+      :flavor="selected?.flavor ?? ''"
       :scope-label="connectionChipScope || selected.name"
       :read-only="Boolean(selected?.readOnly)"
       @close="serverActivityOpen = false"

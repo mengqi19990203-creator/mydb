@@ -3,12 +3,14 @@ import { computed, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
 import { buildColumnStatements } from "../lib/alter";
+import { engineLabel } from "../lib/driver";
 import type { ColumnInfo, Driver } from "../lib/types";
 
 const props = defineProps<{
   open: boolean;
   connectionId: string;
   driver: Driver;
+  flavor?: string;
   table: string;
   column: ColumnInfo | null;
 }>();
@@ -29,17 +31,6 @@ const error = ref("");
 const isSqliteEdit = computed(
   () => props.driver === "sqlite" && props.column !== null,
 );
-
-const driverLabel = computed(() => {
-  switch (props.driver) {
-    case "mysql":
-      return "MySQL / MariaDB";
-    case "postgres":
-      return "PostgreSQL";
-    default:
-      return "SQLite";
-  }
-});
 
 const typeOptions = computed(() => {
   switch (props.driver) {
@@ -205,7 +196,7 @@ async function submit() {
           <h2 id="column-editor-title">
             {{ column ? "编辑字段" : "添加字段" }}
           </h2>
-          <p>{{ table }} · {{ driverLabel }}</p>
+          <p>{{ table }} · {{ engineLabel(driver, flavor) }}</p>
         </div>
         <button class="icon-button" title="关闭" @click="emit('close')">
           <Icon name="close" />

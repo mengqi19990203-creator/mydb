@@ -1,5 +1,6 @@
 import { computed, ref, watch, type Ref } from "vue";
 import * as api from "./api";
+import { driverLabel } from "./driver";
 import type { ConnectionConfig, ConnectionContext } from "./types";
 
 interface SyncScopeOptions {
@@ -17,16 +18,28 @@ const MYSQL_SYSTEM_DATABASES = new Set([
   "performance_schema",
   "sys",
 ]);
+const OCEANBASE_SYSTEM_DATABASES = new Set([...MYSQL_SYSTEM_DATABASES, "oceanbase", "__recyclebin"]);
+const TIDB_SYSTEM_DATABASES = new Set([
+  ...MYSQL_SYSTEM_DATABASES,
+  "metrics_schema",
+  "inspection_schema",
+]);
 
 function visibleDatabases(
   driver: string,
+  flavor: string,
   databases: string[],
   current: string | null | undefined,
 ): string[] {
   if (driver !== "mysql") return databases;
+  const system =
+    flavor === "oceanbase"
+      ? OCEANBASE_SYSTEM_DATABASES
+      : flavor === "tidb"
+        ? TIDB_SYSTEM_DATABASES
+        : MYSQL_SYSTEM_DATABASES;
   return databases.filter(
-    (database) =>
-      !MYSQL_SYSTEM_DATABASES.has(database) || database === current,
+    (database) => !system.has(database) || database === current,
   );
 }
 
@@ -149,7 +162,7 @@ export function useSyncScope(options: SyncScopeOptions) {
     if (connection.id === options.sourceId.value) {
       return `${connection.name} · 当前连接（跨库 / 模式）`;
     }
-    return `${connection.name} · ${connection.driver}`;
+    return `${connection.name} · ${driverLabel(connection.driver, connection.flavor)}`;
   }
 
   function reportError(reason: unknown) {
@@ -256,6 +269,7 @@ export function useSyncScope(options: SyncScopeOptions) {
         if (currentToken !== refreshToken) return;
         const databases = visibleDatabases(
           driver.value,
+          sourceConnection.value?.flavor ?? "",
           allDatabases,
           context.database,
         );
@@ -295,6 +309,7 @@ export function useSyncScope(options: SyncScopeOptions) {
           if (currentToken !== refreshToken) return;
           const databases = visibleDatabases(
             targetDriver.value,
+            targetConnection.value?.flavor ?? "",
             allDatabases,
             targetCtx.database,
           );

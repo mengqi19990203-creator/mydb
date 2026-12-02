@@ -15,6 +15,10 @@ import MongoUsersDialog from "./MongoUsersDialog.vue";
 import PromptDialog from "./PromptDialog.vue";
 import * as api from "../lib/api";
 import { detectDelimiter, parseDelimitedText } from "../lib/clipboard-table";
+import {
+  guardFormulaText,
+  loadCsvFormulaGuard,
+} from "../lib/csv-safety";
 import type {
   MongoCollectionInfo,
   MongoDocumentPage,
@@ -651,9 +655,10 @@ async function runAggregation() {
   }
 }
 
-function escapeCsv(value: string): string {
-  if (/[",\r\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
-  return value;
+function escapeCsv(value: string, formulaGuard: boolean): string {
+  const text = guardFormulaText(value, value, formulaGuard);
+  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
+  return text;
 }
 
 function exportCell(value: unknown): string {
@@ -733,11 +738,16 @@ async function exportDocuments() {
       if (right === "_id") return 1;
       return left.localeCompare(right, "zh-CN");
     });
-    const lines = [keys.map(escapeCsv).join(",")];
+    const formulaGuard = loadCsvFormulaGuard();
+    const lines = [
+      keys.map((key) => escapeCsv(key, formulaGuard)).join(","),
+    ];
     for (const document of documents) {
       lines.push(
         keys
-          .map((key) => escapeCsv(exportCell(document[key])))
+          .map((key) =>
+            escapeCsv(exportCell(document[key]), formulaGuard),
+          )
           .join(","),
       );
     }

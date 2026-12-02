@@ -22,14 +22,21 @@ pub(crate) fn first_keyword(sql: &str) -> &str {
     rest.split_whitespace().next().unwrap_or_default()
 }
 
-pub(crate) fn is_read_query(sql: &str) -> bool {
+pub(crate) fn is_read_query(driver: &str, sql: &str) -> bool {
     let keyword = first_keyword(sql).to_ascii_lowercase();
     let is_read = matches!(
         keyword.as_str(),
         "select" | "with" | "pragma" | "explain" | "show" | "describe" | "desc"
     );
+    if is_read {
+        return true;
+    }
 
-    is_read || sql.to_ascii_lowercase().contains(" returning ")
+    // PostgreSQL and SQLite return rows from INSERT / UPDATE / DELETE ...
+    // RETURNING. MySQL-compatible kernels do not (MariaDB excepted), and the
+    // bare substring would misclassify writes whose string literals contain
+    // the word `returning`.
+    matches!(driver, "postgres" | "sqlite") && sql.to_ascii_lowercase().contains(" returning ")
 }
 
 #[cfg(test)]
@@ -48,12 +55,28 @@ mod tests {
 
     #[test]
     fn recognizes_read_queries() {
-        assert!(is_read_query("SELECT 1"));
+        assert!(is_read_query("postgres", "SELECT 1"));
         assert!(is_read_query(
+            "postgres",
             "-- note\nWITH x AS (SELECT 1) SELECT * FROM x"
         ));
-        assert!(is_read_query("PRAGMA table_info(users)"));
-        assert!(!is_read_query("INSERT INTO t VALUES (1)"));
-        assert!(!is_read_query("CREATE TABLE t (id INTEGER)"));
+        assert!(is_read_query("sqlite", "PRAGMA table_info(users)"));
+        assert!(!is_read_query("mysql", "INSERT INTO t VALUES (1)"));
+        assert!(!is_read_query("postgres", "CREATE TABLE t (id INTEGER)"));
+    }
+
+    #[test]
+    fn returning_counts_as_read_only_where_supported() {
+        assert!(is_read_query(
+            "postgres",
+            "INSERT INTO t VALUES (1) RETURNING id"
+        ));
+        assert!(is_read_query("sqlite", "DELETE FROM t RETURNING *"));
+        // MySQL has no RETURNING clause, so a matching substring is a string
+        // literal, not a result set.
+        assert!(!is_read_query(
+            "mysql",
+            "INSERT INTO log(message) VALUES ('user returning book')"
+        ));
     }
 }

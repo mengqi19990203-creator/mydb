@@ -25,6 +25,10 @@ import Icon from "./Icon.vue";
 import * as api from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
 import {
+  guardFormulaText,
+  loadCsvFormulaGuard,
+} from "../lib/csv-safety";
+import {
   MONGO_CONSOLE_MAX_BYTES,
   loadMongoConsoleDraft,
   mongoCellText,
@@ -548,8 +552,13 @@ async function exportResult() {
   const isCsv = path.toLocaleLowerCase().endsWith(".csv");
   let contents: string;
   if (isCsv) {
-    const escape = (value: string) =>
-      /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+    const formulaGuard = loadCsvFormulaGuard();
+    const escape = (value: string) => {
+      const text = guardFormulaText(value, value, formulaGuard);
+      return /[",\r\n]/.test(text)
+        ? `"${text.replace(/"/g, '""')}"`
+        : text;
+    };
     if (outcome.values.length) {
       contents = ["values", ...outcome.values.map((value) => escape(mongoCellText(value)))].join("\r\n");
     } else {

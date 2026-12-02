@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { writeClipboard } from "../lib/clipboard";
+import { engineLabel } from "../lib/driver";
 import {
   defaultExpandedIds,
   flattenExplain,
@@ -28,6 +29,10 @@ const notice = ref("");
 const parsed = computed(() =>
   props.result ? parseExplainResult(props.result) : null,
 );
+const explainLabel = computed(() => {
+  if (!props.result) return "";
+  return engineLabel(props.result.driver, props.result.flavor);
+});
 const flatNodes = computed(() =>
   parsed.value ? flattenExplain(parsed.value.roots, expanded.value) : [],
 );
@@ -140,7 +145,7 @@ async function copyDetail() {
 
     <template v-if="parsed">
       <div class="explain-summary">
-        <span class="explain-chip">{{ result?.driver }}</span>
+        <span class="explain-chip">{{ explainLabel }}</span>
         <span class="explain-chip">{{ parsed.format }}</span>
         <span class="explain-chip">{{ parsed.summary.nodeCount }} 节点</span>
         <span class="explain-chip">最高成本 {{ parsed.summary.topCost }}</span>

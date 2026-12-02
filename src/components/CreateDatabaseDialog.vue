@@ -3,10 +3,20 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 
 const MYSQL_CHARSETS = ["utf8mb4", "utf8mb3", "latin1", "gbk", "big5", "binary"];
+// OceanBase supports additional charsets (validated again by the server).
+const OCEANBASE_CHARSETS = [
+  ...MYSQL_CHARSETS,
+  "gb18030",
+  "gb2312",
+  "ascii",
+  "utf16",
+  "utf16le",
+];
 
 const props = defineProps<{
   open: boolean;
   driver: "mysql" | "postgres";
+  flavor?: string;
   mode?: "database" | "schema";
 }>();
 
@@ -32,6 +42,9 @@ const submitting = ref(false);
 const isMysql = computed(
   () => props.driver === "mysql" && props.mode !== "schema",
 );
+const charsets = computed(() =>
+  props.flavor === "oceanbase" ? OCEANBASE_CHARSETS : MYSQL_CHARSETS,
+);
 const isSchema = computed(() => props.mode === "schema");
 const title = computed(() =>
   isSchema.value
@@ -47,13 +60,11 @@ function validate(): string {
   if (value.includes(";")) return "名称不能包含分号";
   const limit = isMysql.value ? 64 : 63;
   if (value.length > limit) return `名称不能超过 ${limit} 个字符`;
-  if (
-    isMysql.value &&
-    ["information_schema", "mysql", "performance_schema", "sys"].includes(
-      value.toLowerCase(),
-    )
-  ) {
-    return "不能创建系统数据库";
+  if (isMysql.value) {
+    const system = ["information_schema", "mysql", "performance_schema", "sys"];
+    if (props.flavor === "oceanbase") system.push("oceanbase", "__recyclebin");
+    if (props.flavor === "tidb") system.push("metrics_schema", "inspection_schema");
+    if (system.includes(value.toLowerCase())) return "不能创建系统数据库";
   }
   return "";
 }
@@ -145,7 +156,7 @@ defineExpose({
         <label class="export-field">
           <span class="export-label">字符集</span>
           <select v-model="charset">
-            <option v-for="value in MYSQL_CHARSETS" :key="value" :value="value">
+            <option v-for="value in charsets" :key="value" :value="value">
               {{ value }}
             </option>
           </select>
@@ -159,6 +170,9 @@ defineExpose({
             spellcheck="false"
           />
         </label>
+        <p v-if="flavor === 'oceanbase'" class="hint">
+          OceanBase 使用 MySQL 5.7 兼容排序规则，不支持 utf8mb4_0900_*；字符集会由服务器再次校验。
+        </p>
         <label class="export-check">
           <input v-model="switchAfter" type="checkbox" />
           <span>创建后切换到此数据库</span>

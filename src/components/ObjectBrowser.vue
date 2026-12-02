@@ -16,6 +16,7 @@ import type { Driver, TableInfo } from "../lib/types";
 const props = defineProps<{
   connectionId: string;
   driver: Driver;
+  flavor?: string;
   tables: TableInfo[];
   databases: string[];
   activeDatabase: string | null;
@@ -253,21 +254,34 @@ function nodeMenuDropNamespace() {
 
 function systemNamespace(menu: { kind: "database" | "schema"; name: string }): boolean {
   if (menu.kind === "database") {
-    return (
-      props.driver === "mysql" &&
-      ["information_schema", "mysql", "performance_schema", "sys"].includes(
-        menu.name.toLowerCase(),
-      )
-    );
+    const system = ["information_schema", "mysql", "performance_schema", "sys"];
+    if (props.flavor === "oceanbase") system.push("oceanbase", "__recyclebin");
+    if (props.flavor === "tidb") system.push("metrics_schema", "inspection_schema");
+    return props.driver === "mysql" && system.includes(menu.name.toLowerCase());
   }
   if (props.driver !== "postgres") return true;
   const lower = menu.name.toLowerCase();
+  const openGaussFamily = ["opengauss", "gaussdb", "vastbase", "mogdb", "panweidb", "gbase8c"];
+  const openGaussSchemas = [
+    "blockchain",
+    "cstore",
+    "db4ai",
+    "dbe_perf",
+    "dbe_pldebugger",
+    "dbe_sql_util",
+    "dbe_utility",
+    "m_schema",
+    "pkg_service",
+    "snapshot",
+    "sqladvisor",
+  ];
   return (
     lower === "pg_catalog" ||
     lower === "information_schema" ||
     lower === "pg_toast" ||
     lower.startsWith("pg_temp_") ||
-    lower.startsWith("pg_toast_temp_")
+    lower.startsWith("pg_toast_temp_") ||
+    (openGaussFamily.includes(props.flavor ?? "") && openGaussSchemas.includes(lower))
   );
 }
 

@@ -8,6 +8,7 @@ import type { Driver, ServerUser, ServerUserDetail } from "../lib/types";
 const props = defineProps<{
   connectionId: string;
   driver: Driver;
+  flavor?: string;
   active: boolean;
   readOnly?: boolean;
 }>();
@@ -29,11 +30,19 @@ const selectedUser = computed(
   () => users.value.find((user) => keyOf(user) === selectedKey.value) ?? null,
 );
 
+// OceanBase accounts are `user@tenant`; the MySQL-style Host column does not
+// identify them.
+const oceanbase = computed(
+  () => props.driver === "mysql" && props.flavor === "oceanbase",
+);
+
 const filtered = computed(() => {
   const term = search.value.trim().toLowerCase();
   if (!term) return users.value;
   return users.value.filter((user) =>
-    `${user.name}@${user.host}`.toLowerCase().includes(term),
+    (oceanbase.value ? user.name : `${user.name}@${user.host}`)
+      .toLowerCase()
+      .includes(term),
   );
 });
 
@@ -176,7 +185,7 @@ defineExpose({ refresh });
           <thead>
             <tr>
               <th>{{ driver === "mysql" ? "用户" : "角色" }}</th>
-              <th v-if="driver === 'mysql'">Host</th>
+              <th v-if="driver === 'mysql' && !oceanbase">Host</th>
               <th
                 v-for="column in summaryColumns"
                 :key="column"
@@ -197,7 +206,7 @@ defineExpose({ refresh });
               @keydown.enter.prevent="select(user)"
             >
               <td class="mono">{{ user.name }}</td>
-              <td v-if="driver === 'mysql'" class="mono">{{ user.host || "—" }}</td>
+              <td v-if="driver === 'mysql' && !oceanbase" class="mono">{{ user.host || "—" }}</td>
               <td
                 v-for="column in summaryColumns"
                 :key="column"
@@ -279,6 +288,7 @@ defineExpose({ refresh });
       :open="grantOpen"
       :connection-id="connectionId"
       :driver="driver"
+      :flavor="flavor"
       :user="selectedUser"
       :database="currentDatabase"
       :schema="currentSchema"

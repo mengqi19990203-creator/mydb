@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import { engineLabel } from "../lib/driver";
 import type { ColumnInfo, Driver, TableInfo } from "../lib/types";
 
 export interface ForeignKeyDraft {
@@ -16,6 +17,7 @@ const props = defineProps<{
   open: boolean;
   table: string;
   driver: Driver;
+  flavor?: string;
   columns: ColumnInfo[];
   tables: TableInfo[];
 }>();
@@ -108,7 +110,7 @@ function submit() {
       <header class="modal-header">
         <div>
           <h2>添加外键</h2>
-          <p>{{ table }} · {{ driver === "mysql" ? "MySQL" : "PostgreSQL" }}</p>
+          <p>{{ table }} · {{ engineLabel(driver, flavor) }}</p>
         </div>
         <button class="icon-button" title="关闭" @click="emit('close')">
           <Icon name="close" />

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
+import { driverLabel } from "../lib/driver";
 import { useSyncScope } from "../lib/sync-scope";
 import type {
   ConnectionConfig,
@@ -296,7 +297,7 @@ onBeforeUnmount(() => {
                   :key="connection.id"
                   :value="connection.id"
                 >
-                  {{ connection.name }} · {{ connection.driver }}
+                  {{ connection.name }} · {{ driverLabel(connection.driver, connection.flavor) }}
                 </option>
               </select>
             </label>
@@ -308,7 +309,7 @@ onBeforeUnmount(() => {
                   :key="connection.id"
                   :value="connection.id"
                 >
-                  {{ connection.name }} · {{ connection.driver }}
+                  {{ connection.name }} · {{ driverLabel(connection.driver, connection.flavor) }}
                 </option>
               </select>
             </label>
@@ -453,6 +454,13 @@ onBeforeUnmount(() => {
             <p class="message success">
               {{ result.cancelled ? "传输已取消" : "传输完成" }} · 已传输
               {{ result.tables }} 张表 · {{ result.rows }} 行
+            </p>
+            <p
+              v-for="warning in result.warnings"
+              :key="warning"
+              class="message warning"
+            >
+              {{ warning }}
             </p>
             <div v-if="result.failures.length" class="transfer-failures">
               <p v-for="failure in result.failures" :key="failure.table">

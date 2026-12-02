@@ -50,6 +50,18 @@ fn driver_for_connection(app: &AppHandle, connection_id: &str) -> Result<String,
     }
 }
 
+fn flavor_for_connection(app: &AppHandle, connection_id: &str) -> String {
+    storage::load_connections(app)
+        .ok()
+        .and_then(|connections| {
+            connections
+                .into_iter()
+                .find(|item| item.id == connection_id)
+        })
+        .map(|config| config.flavor)
+        .unwrap_or_default()
+}
+
 fn percent(numerator: f64, denominator: f64) -> Option<f64> {
     if denominator > 0.0 {
         Some((numerator / denominator * 1000.0).round() / 10.0)
@@ -111,6 +123,7 @@ pub(crate) struct ServerSnapshot {
 pub(crate) async fn collect_server_snapshot(
     driver: &Arc<dyn crate::db::DatabaseDriver>,
     driver_kind: &str,
+    flavor: &str,
 ) -> Result<ServerSnapshot, String> {
     let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
 
@@ -285,12 +298,26 @@ pub(crate) async fn collect_server_snapshot(
         qps_counter = number_cell(&stats, 0, 3);
     }
 
+    let vendor_schemas = crate::db::postgres::vendor_system_schemas(flavor);
+    let schema_filter = if vendor_schemas.is_empty() {
+        String::new()
+    } else {
+        let names = vendor_schemas
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(" AND n.nspname NOT IN ({names})")
+    };
+
     let table_count = driver
         .execute(
-            "SELECT count(*) FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p') \
-               AND n.nspname NOT IN ('pg_catalog', 'information_schema')",
+            &format!(
+                "SELECT count(*) FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r', 'p') \
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema'){schema_filter}"
+            ),
             10,
         )
         .await
@@ -299,13 +326,15 @@ pub(crate) async fn collect_server_snapshot(
 
     let top_tables = driver
         .execute(
-            "SELECT c.relname, pg_total_relation_size(c.oid), \
-                    pg_table_size(c.oid), pg_indexes_size(c.oid) \
-             FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p') \
-               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-             ORDER BY pg_total_relation_size(c.oid) DESC LIMIT 5",
+            &format!(
+                "SELECT c.relname, pg_total_relation_size(c.oid), \
+                        pg_table_size(c.oid), pg_indexes_size(c.oid) \
+                 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r', 'p') \
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema'){schema_filter} \
+                 ORDER BY pg_total_relation_size(c.oid) DESC LIMIT 5"
+            ),
             10,
         )
         .await
@@ -354,7 +383,8 @@ pub async fn server_overview(
 ) -> Result<ServerOverview, String> {
     let driver_kind = driver_for_connection(&app, &connection_id)?;
     let driver = driver_for(&app, &state, &connection_id).await?;
-    let snapshot = collect_server_snapshot(&driver, &driver_kind).await?;
+    let flavor = flavor_for_connection(&app, &connection_id);
+    let snapshot = collect_server_snapshot(&driver, &driver_kind, &flavor).await?;
 
     let mut metrics = Vec::new();
     if snapshot.driver == "mysql" {
@@ -575,28 +605,46 @@ pub async fn server_user_grants(
     }
 
     if driver_kind == "mysql" {
+        let oceanbase = flavor_for_connection(&app, &connection_id) == "oceanbase";
         let account_name = escape_sql_literal(&name);
         let account_host = escape_sql_literal(if host.trim().is_empty() { "%" } else { &host });
-        let result = driver
-            .execute(
-                &format!("SHOW GRANTS FOR '{account_name}'@'{account_host}'"),
-                200,
-            )
-            .await
-            .map_err(|error| format!("读取授权失败: {error}"))?;
+        let bare = format!("SHOW GRANTS FOR '{account_name}'");
+        let at_host = format!("SHOW GRANTS FOR '{account_name}'@'{account_host}'");
+        // OceanBase accounts are `user@tenant`, not `user` + Host; try the
+        // bare form first there and keep the other form as a fallback.
+        let (primary, fallback) = if oceanbase {
+            (bare, at_host)
+        } else {
+            (at_host, bare)
+        };
+        let result = match driver.execute(&primary, 200).await {
+            Ok(result) => result,
+            Err(first) => driver
+                .execute(&fallback, 200)
+                .await
+                .map_err(|_| format!("读取授权失败: {first}"))?,
+        };
         let grants = (0..result.rows.len())
             .filter_map(|row| sanitize_grant(&cell(&result, row, 0)))
             .collect();
+        let mut notes = vec![
+            "只读查看；授权与回收请使用 SQL 或专用工具。".to_string(),
+            "不显示密码散列或认证字符串。".to_string(),
+        ];
+        if oceanbase {
+            notes.push("OceanBase 账号形如「用户名@租户」，不区分 Host。".to_string());
+        }
         return Ok(ServerUserDetail {
             name,
-            host: host.trim().to_string(),
+            host: if oceanbase {
+                String::new()
+            } else {
+                host.trim().to_string()
+            },
             grants,
             memberships: Vec::new(),
             privileges: Vec::new(),
-            notes: vec![
-                "只读查看；授权与回收请使用 SQL 或专用工具。".to_string(),
-                "不显示密码散列或认证字符串。".to_string(),
-            ],
+            notes,
         });
     }
 
@@ -668,17 +716,40 @@ pub async fn server_processes(
     let driver_kind = driver_for_connection(&app, &connection_id)?;
     let driver = driver_for(&app, &state, &connection_id).await?;
     if driver_kind == "mysql" {
-        let result = driver.execute("SHOW FULL PROCESSLIST", 500).await?;
+        // Some MySQL-compatible servers only implement the short form, and
+        // OceanBase adds Tenant / Ip / Port columns, so map by column name.
+        let result = match driver.execute("SHOW FULL PROCESSLIST", 500).await {
+            Ok(result) => result,
+            Err(_) => driver.execute("SHOW PROCESSLIST", 500).await?,
+        };
+        let index = |name: &str| {
+            result
+                .columns
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(name))
+        };
+        let (id, user, database, command, time, state, info) = (
+            index("Id"),
+            index("User"),
+            index("db"),
+            index("Command"),
+            index("Time"),
+            index("State"),
+            index("Info"),
+        );
+        let value = |row: usize, column: Option<usize>| {
+            column.map(|column| cell(&result, row, column)).unwrap_or_default()
+        };
         return Ok((0..result.rows.len())
             .map(|row| ServerProcess {
-                id: cell(&result, row, 0),
-                user: cell(&result, row, 1),
-                database: cell(&result, row, 3),
-                state: format!("{} {}", cell(&result, row, 4), cell(&result, row, 6))
+                id: value(row, id),
+                user: value(row, user),
+                database: value(row, database),
+                state: format!("{} {}", value(row, command), value(row, state))
                     .trim()
                     .to_string(),
-                time_seconds: cell(&result, row, 5).parse().unwrap_or(0),
-                info: cell(&result, row, 7),
+                time_seconds: value(row, time).parse().unwrap_or(0),
+                info: value(row, info),
             })
             .collect());
     }
@@ -686,7 +757,7 @@ pub async fn server_processes(
     let result = driver
         .execute(
             "SELECT pid, usename, datname, state, \
-                    EXTRACT(EPOCH FROM (now() - query_start()))::bigint AS seconds, query \
+                    EXTRACT(EPOCH FROM (now() - query_start))::bigint AS seconds, query \
              FROM pg_stat_activity \
              WHERE pid <> pg_backend_pid() \
              ORDER BY query_start NULLS LAST",

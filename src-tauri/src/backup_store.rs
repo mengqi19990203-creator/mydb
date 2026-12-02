@@ -48,18 +48,9 @@ fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
 }
 
 fn save_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
-    }
     let raw = serde_json::to_string_pretty(value)
         .map_err(|error| format!("序列化备份配置失败: {error}"))?;
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, raw).map_err(|error| format!("写入备份配置失败: {error}"))?;
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&temp, path).map_err(|error| format!("保存备份配置失败: {error}"))
+    crate::settings::write_json_atomic(path, &raw, "备份配置")
 }
 
 pub(crate) fn load_jobs(app: &AppHandle) -> Vec<BackupJob> {

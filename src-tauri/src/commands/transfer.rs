@@ -208,6 +208,20 @@ pub async fn transfer_table_data(
     if !["sqlite", "mysql", "postgres"].contains(&target_kind.as_str()) {
         return Err("目标连接不是支持表数据传输的 SQL 数据库".to_string());
     }
+    // MySQL and OceanBase share the driver name but not the DDL surface, so
+    // their tables are created through the type-mapping path instead of a
+    // verbatim DDL copy.
+    let same_engine =
+        source_kind == target_kind && source_config.flavor == target_config.flavor;
+    let mut warnings = Vec::new();
+    if let Some(warning) = super::flavor_warning(
+        &source_kind,
+        &source_config.flavor,
+        &target_kind,
+        &target_config.flavor,
+    ) {
+        warnings.push(warning);
+    }
     let mode = options.mode.to_ascii_lowercase();
     if !matches!(mode.as_str(), "append" | "upsert" | "truncate") {
         return Err("未知传输模式".to_string());
@@ -269,7 +283,7 @@ pub async fn transfer_table_data(
                 if !options.create_missing {
                     return Err(format!("目标表 {} 不存在", table.target_table));
                 }
-                if source_kind == target_kind {
+                if same_engine {
                     let ddl = source.dump_table_ddl(&table.source_table).await?;
                     let renamed =
                         rename_ddl_object(&ddl, &quote(&table.target_table, &target_kind))?;
@@ -302,12 +316,18 @@ pub async fn transfer_table_data(
                 return Err("upsert 模式要求目标表有主键".to_string());
             }
             if mode == "truncate" {
-                target
-                    .execute(
-                        &format!("DELETE FROM {}", quote(&table.target_table, &target_kind)),
-                        1,
+                // Distributed MySQL kernels (TDSQL / GoldenDB) reject DELETE
+                // without WHERE; TRUNCATE matches the mode's intent and resets
+                // AUTO_INCREMENT like the SQLite/PG branches already do.
+                let sql = if target_kind == "sqlite" {
+                    format!("DELETE FROM {}", quote(&table.target_table, &target_kind))
+                } else {
+                    format!(
+                        "TRUNCATE TABLE {}",
+                        quote(&table.target_table, &target_kind)
                     )
-                    .await?;
+                };
+                target.execute(&sql, 1).await?;
             }
 
             let mut source_columns: Option<Vec<String>> = None;
@@ -411,6 +431,7 @@ pub async fn transfer_table_data(
         tables: completed_tables,
         rows: total_rows,
         failures,
+        warnings,
         cancelled,
     })
 }

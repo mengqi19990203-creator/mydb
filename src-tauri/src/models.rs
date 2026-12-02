@@ -31,6 +31,11 @@ pub struct ConnectionConfig {
     pub id: String,
     pub name: String,
     pub driver: String,
+    /// Compatibility flavor for drivers that share one protocol, e.g.
+    /// `oceanbase` / `tidb` on MySQL or `kingbase` / `opengauss` on
+    /// PostgreSQL. See `flavor.rs` for the registry and default ports.
+    #[serde(default)]
+    pub flavor: String,
     pub group: String,
     pub color: String,
     // SQLite
@@ -98,6 +103,7 @@ impl Default for ConnectionConfig {
             id: String::new(),
             name: String::new(),
             driver: default_driver(),
+            flavor: String::new(),
             group: String::new(),
             color: default_color(),
             file: String::new(),
@@ -275,6 +281,15 @@ pub struct MongoCollectionStats {
     pub read_only: Option<bool>,
 }
 
+/// Result of a connection test. `flavor` and `version` are only filled for
+/// servers that can report them (currently MySQL / OceanBase).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionInfo {
+    pub flavor: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResult {
@@ -310,6 +325,9 @@ pub struct QueryEditability {
 #[serde(rename_all = "camelCase")]
 pub struct ExplainResult {
     pub driver: String,
+    /// `oceanbase` when the connection targets OceanBase (MySQL mode).
+    #[serde(default)]
+    pub flavor: String,
     pub statement: String,
     pub explain_sql: String,
     pub format: String,
@@ -1237,6 +1255,7 @@ pub struct TransferResult {
     pub tables: usize,
     pub rows: u64,
     pub failures: Vec<TransferFailure>,
+    pub warnings: Vec<String>,
     pub cancelled: bool,
 }
 

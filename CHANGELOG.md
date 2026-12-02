@@ -4,6 +4,85 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-02
+
+### 新增
+
+- **连接类型品牌图标**：新建 / 编辑连接对话框的数据库类型改为带图标的自定义下拉，按「基础类型 / MySQL 协议兼容 / PostgreSQL 协议兼容」分组；MySQL、MariaDB、TiDB、OceanBase、PolarDB for MySQL、PolarDB-X、TDSQL、GreatSQL、GoldenDB、KingbaseES、PanWeiDB、GBase 8c、Vastbase、HighGo、MogDB、IvorySQL、openGauss、GaussDB、PolarDB for PostgreSQL、AntDB 都显示各自的品牌图标，连接侧栏、工作区、首页与标题栏沿用同一套图标。下拉支持方向键 / Home / End / Enter / Esc，空间不足时向上展开并在视口内滚动。
+- **OceanBase（MySQL 模式）连接**：连接对话框的数据库类型新增 OceanBase（MySQL 模式），内部复用 MySQL 驱动，默认端口 2881、默认库 `mysql`，用户名支持 `root@租户名` 形式；对象树、查询、表结构、数据编辑 / 导入导出、结构同步与数据同步等 MySQL 能力全部可用。OceanBase Oracle 模式暂不支持，对话框内已提示。
+- **OceanBase 展示与导入导出**：连接侧栏、标题栏、工作区与首页显示 OceanBase 名称和图标（新增 `assets/drivers/oceanbase.svg`）；服务器信息页驱动显示 `oceanbase`，连接信息可生成 `jdbc:oceanbase://`；mydb JSON 导入导出保留 flavor，DBeaver / Navicat 导入可识别 OceanBase 类型。
+- **OceanBase 自动识别**：测试连接会读取服务器 `VERSION()`，检测到 OceanBase（MySQL 模式）时自动把数据库类型切换为 OceanBase 并显示版本号，原来按 MySQL 配置的连接无需重建；已选 OceanBase 时只显示检测结果，不重复切换。
+- **国产数据库兼容（MySQL / PostgreSQL 协议）**：连接类型下拉按「MySQL 协议兼容」「PostgreSQL 协议兼容」分组，新增 TiDB、PolarDB for MySQL、GoldenDB（中兴通讯）、PolarDB-X、TDSQL（MySQL 版）、GreatSQL，以及 KingbaseES（人大金仓）、openGauss、GaussDB、PolarDB for PostgreSQL、Vastbase（海量数据）、HighGo（瀚高）、MogDB（云和恩墨）、IvorySQL，共用对应协议驱动，默认端口分别为 4000 / 3306 / 3306 / 3306 / 3306 / 3306 与 54321 / 5432 / 8000 / 1921 / 5432 / 5866 / 5432 / 5432。连接侧栏、标题栏、工作区、服务器信息、执行计划、恢复与同步对话框统一显示所选内核名称；测试连接会先读版本串，未识别时再检查 `version_comment`、厂商版本变量（GreatSQL、PolarDB、TDSQL、GoldenDB）或 HighGo `kernel_version()`，自动识别内核并切换连接类型。另补充 MariaDB（MySQL 协议，3306）以及 PanWeiDB（中国移动磐维）、GBase 8c（南大通用）、AntDB（亚信科技）三个 PostgreSQL 协议内核（默认 5432）；openGauss 系中带品牌名的版本串会优先识别为自身内核。GBase 8a 虽使用 MySQL 协议，但服务端不实现预处理语句，暂不开放（见下方说明）。
+- **CSV 公式注入防护**：查询结果、表数据当前页、表数据导出、对象树导出、MongoDB 文档与命令结果等全部 CSV 导出，统一对以 `=`、`+`、`-`、`@`、制表符或回车开头的文本加单引号前缀，避免在 Excel / Numbers / LibreOffice 中打开时触发公式或 DDE 命令；JSON 数字与电话号、负数等纯数字文本（如 `+8613800138000`、`-5`）保持原样。设置中心「安全」新增开关（默认开启），关闭后导出原始文本；XLSX 本就按字符串写入，不受影响。
+
+### 修复
+
+- **OceanBase 服务器信息**：连接与服务器信息面板的「驱动」跟随连接类型显示 `OCEANBASE`（此前即使选了 OceanBase 也显示 `MYSQL`）；按 MySQL 类型连接 OceanBase 时，服务器信息新增「服务器类型：OceanBase（MySQL 兼容模式）」提示。
+- **OceanBase 内部库隔离**：对象树的数据库列表、全局对象元数据与库内搜索不再出现 `oceanbase`、`__recyclebin` 等租户内部模式；新建 / 删除数据库时后端与「新建数据库」对话框都会拒绝这些系统库，避免误操作租户内部对象。
+- **OceanBase 元数据兼容回退**：导出数据时 `information_schema.columns.extra` 不可用会回退到 `generation_expression` 判断生成列；事件 DDL 读取失败会回退到事件定义查询；`SHOW FULL PROCESSLIST` 不可用会回退到短格式并按列名取值（兼容 OceanBase 多出的 Tenant / Ip / Port 列）；库内搜索的例程与字段查询失败不再连带丢弃已命中的表。
+- **OceanBase 账号显示与授权**：服务器用户列表隐藏 MySQL 式 Host 列并按 `user@tenant` 搜索；用户详情读取 `SHOW GRANTS` 时优先使用不带 Host 的账号形式，失败再回退带 Host 形式；授权 / 回收对话框对 OceanBase 只显示并生成 `'user@tenant'`，不再追加 Host。
+- **OceanBase 导出字面量**：导出数据不再依赖 OceanBase 兼容层未必提供的 `QUOTE()`、`CONCAT()` 与 `CAST ... AS BINARY`：文本列按原值读取后在客户端转义，二进制列用 `HEX()` 返回十六进制再在客户端包成 `X'...'`；导出失败时会逐列探测并在错误中点名具体列，单元格二进制读取在 `CAST AS BINARY` 失败时回退为直接切片。
+- **日期时间值不再静默变 NULL**：MySQL / OceanBase 查询结果中的 DATE、DATETIME、TIMESTAMP、TIME 改为按服务器文本形式读取，修复零日期、超过 24 小时的 TIME 等合法值被 chrono 解码失败后显示为 NULL 的问题；非文本行仍保留 chrono 解码回退。
+- **无主键表在 OceanBase 上的行编辑提示**：OceanBase 版本不支持带 LIMIT 的 UPDATE / DELETE 时，行内编辑与删除会返回明确原因，并提示该表没有主键、需先添加主键，而不是只显示原始语法错误。
+- **跨内核备份 / 同步警告**：结构同步与数据同步在 MySQL ↔ OceanBase 之间比较时，会在结果上方显示「同协议、不同内核」警告；数据转移跨 flavor 时不再直接复制 DDL，改为按目标类型映射建表并返回警告；NB3 备份恢复到 OceanBase 连接时提示排序规则、DDL 选项与存储引擎参数可能不兼容。
+- **OceanBase 字符集与排序规则**：新建数据库不再只依赖固定字符集白名单，后端会向 `information_schema.character_sets` / `collations` 校验字符集是否存在、排序规则是否属于该字符集（视图不可用时回退白名单）；「新建数据库」对话框在 OceanBase 下提供 gb18030、gb2312 等额外字符集，并提示不支持 MySQL 8 的 `utf8mb4_0900_*` 排序规则。
+- **PostgreSQL 兼容内核元数据回退**：读取字段时缺少 `attidentity`（PostgreSQL 10+）、函数 / 过程列表与 DDL 缺少 `prokind`（PostgreSQL 11+）、序列 DDL 缺少 `pg_sequence`（PostgreSQL 10+）都会自动回退到旧版目录查询；索引与外键不再依赖 `LATERAL` / `WITH ORDINALITY`，改为按 `int2vector` 与数组文本解析字段序号；库内字段补全的主键标记改用相关 `EXISTS`，覆盖 openGauss 等基于旧版内核的数据库。
+- **PostgreSQL 旧内核导出与识别**：导出 SQL INSERT 读取生成列信息时，若 `information_schema.columns` 没有 `is_generated`（PostgreSQL 11 及更早、openGauss / GaussDB / Vastbase 等），自动回退为只读取字段名，不再因生成列信息缺失而导出失败；HighGo 的 `version()` 未带品牌时会再调用 `kernel_version()` 识别内核。
+- **PostgreSQL 旧内核复制表与删除函数**：复制表先尝试 `OVERRIDING SYSTEM VALUE`（PostgreSQL 10+），失败后改用普通 `INSERT ... SELECT` 重试，openGauss / GaussDB / KingbaseES V8R2 不再必然失败且不会误删刚创建的目标表；删除函数 / 过程改用 `DROP FUNCTION` / `DROP PROCEDURE`，不再依赖 PostgreSQL 11+ 的 `DROP ROUTINE`。
+- **PostgreSQL 整型与单精度显示为 NULL**：查询结果解码按 INT2 / INT4 / INT8 / FLOAT4 / FLOAT8 分别使用 `i16` / `i32` / `i64` / `f32` / `f64`，数组同样补齐；sqlx 按 PostgreSQL 类型精确匹配，此前小整型与 `real` 列会静默显示为 NULL。
+- **执行计划回退**：PostgreSQL 协议连接在服务端不支持 `EXPLAIN (FORMAT JSON, …, SETTINGS …)`（`SETTINGS` 为 PostgreSQL 12+）时，先尝试去掉 `SETTINGS` 的 JSON 计划（覆盖 PostgreSQL 11、openGauss / GaussDB / Vastbase 等），仍失败再回退为普通 `EXPLAIN` 表格。
+- **认证方式提示**：PostgreSQL 协议内核返回不支持的认证方式（如 openGauss / GaussDB 默认 sha256）时，连接错误会附带调整服务端 `pg_hba.conf` 的提示，而不是只显示底层协议错误。
+- **MySQL 协议二进制行的时间值与 BIT 备份**：查询结果 / 表数据在二进制协议下返回的 DATE、DATETIME、TIMESTAMP、TIME 改为先按原始字节判断文本或打包格式，再解码为服务器文本形式；超过 24 小时的 TIME、负 TIME、零日期与微秒不再显示为控制字符或 NULL。SQL 备份导出改走文本协议，BIT 列的 `CAST(... AS UNSIGNED)` 按文本读取，不再把二进制数值当成字符串写进备份。
+- **MySQL 函数索引**：函数索引部分的 `information_schema.statistics.column_name` 为 NULL，读取索引时不再当作空列名，而是整体跳过该索引，避免结构同步生成非法的 `CREATE INDEX` 语句。
+- **PolarDB-X 取消查询**：`KILL QUERY` 改走文本协议；PolarDB-X 的预处理语句只允许 DML，原实现取消长时间查询会失败。
+- **无主键表的 LIMIT 行编辑提示**：带 `LIMIT` 的 UPDATE / DELETE 被服务端拒绝时，错误提示不再只针对 OceanBase，TDSQL、PolarDB-X、GoldenDB 等内核同样会说明该表没有主键并建议先添加主键；同时放宽「不支持 / 语法错误」的识别范围。
+- **分布式内核清空表与数据同步截断**：TDSQL / GoldenDB 等拒绝不带 WHERE 的 DELETE，「清空表」失败时会提示改用「截断表」；数据同步的截断模式对 MySQL / PostgreSQL 目标改用 `TRUNCATE TABLE`，SQLite 仍用 `DELETE FROM`。
+- **内核默认数据库**：KingbaseES 与 HighGo 不初始化 `postgres` 库，留空数据库时连接串、连接校验、实际连接与连接对话框占位提示改为分别使用 `test` / `highgo`，不再因默认库不存在而连接失败。
+- **openGauss 系系统模式隔离**：openGauss / GaussDB / Vastbase / MogDB / PanWeiDB / GBase 8c 的模式列表、全局对象搜索以及服务器信息 / 概况的表数量与「最大表」不再包含 `dbe_perf`、`snapshot`、`cstore`、`db4ai`、`m_schema`、`pkg_service`、`sqladvisor` 等内核自带模式，删除模式时一并拦截。
+- **TiDB 内部库隔离**：TiDB 连接的数据库列表、对象搜索与同步目标不再出现 `metrics_schema`、`inspection_schema`，新建 / 删除数据库时也会拒绝，避免误操作监控与巡检库。
+- **RETURNING 误判**：MySQL 协议连接不再因为 INSERT / UPDATE 语句的字符串字面量里含 `returning` 就走查询分支，写操作的受影响行数恢复显示；PostgreSQL 与 SQLite 的 `INSERT ... RETURNING` 仍按返回结果集处理。
+- **含中文注释的 SQL 文件预览卡死**：SQL 脚本行首 `DELIMITER` 检测按字节截取前 9 个字符，遇到 `/*逻辑删除*/`、`#逻辑删除说明` 这类以中文开头的注释会 panic，恢复对话框一直停在「正在分析」且「开始恢复」无响应；改为按字节比较关键字，补充多字节行回归测试。
+- **内核识别顺序**：`polardb`、`openGauss`、`GaussDB` 等通用标记不再抢先匹配带品牌的内核，PolarDB-X 版本串写成 `PolarDB-X` 时也能识别，Vastbase / MogDB 等 openGauss 衍生内核的版本串仍带 `openGauss` 时优先报告自身名称；补充识别顺序回归测试。
+- **服务器活动在 PG 协议连接上整体报错**：`pg_stat_activity` 查询把 `query_start` 列误写成 `query_start()`，服务端返回「函数不存在」，导致概览、进程与用户三个页签一起失败（覆盖原生 PostgreSQL 与全部 PG 协议内核）；改为列引用后恢复，会话面板同步修复。
+- **KingbaseES 系统模式隔离**：`sys`、`sys_catalog`、`sysaudit`、`sysmac` 等 Oracle 兼容字典模式不再出现在模式列表、服务器对象统计与全局对象搜索中，删除模式时一并拦截；原生 PostgreSQL 中同名模式不受影响。
+- **只读模式 SELECT INTO 绕过**：只读连接此前允许 `SELECT * INTO newtable FROM t`（PostgreSQL 协议内核合法建表语法）与 `SELECT ... INTO @var`（MySQL 会话变量写入）；只读关键字表补充 `into`，两类语句现在都会被拒绝。
+- **只读分类器忽略方言差异**：`#` 仅在 MySQL 按行注释处理，openGauss / PostgreSQL 等内核的 `#` 是位异或运算符；单引号内的反斜杠转义仅在 MySQL 启用，PostgreSQL 标准字符串按 `''` 双写并由 `E'...'` 单独启用转义；MySQL 的 `--` 仅在后跟空白时按注释处理。修复 `SELECT 'C:\' , pg_terminate_backend(...)` 把后续调用吞进字符串、以及 `#` 后语句被误删的只读绕过。
+- **SQL 文件切分按驱动处理引号与注释**：`split_sql_script` 增加驱动参数，SQL 文件预览、执行、恢复与执行计划统一传入连接类型；PostgreSQL 脚本中的 `'C:\'` 不再因把 `\'` 当作转义而误报「引号未闭合」，`#` 不再吞掉同一行的分号，`E'...'` 按转义字符串处理，MySQL `--` 需后跟空白才切分为注释。
+- **条件批量更新 WHERE 校验误拒**：PostgreSQL 的 `E'O\'Reilly'` 与 MySQL 默认模式下的双引号字符串 `"O\"Reilly"` 不再被误报「引号未闭合」；PostgreSQL 普通字符串 `'O\'Reilly'` 仍按标准字符串规则拒绝。
+- **SSH 主机密钥校验失败时放行**：`known_hosts` 读取失败、主机密钥已变化或密钥无法解析时，SSH 隧道此前仍会继续连接（fail-open），存在中间人攻击风险；现改为直接拒绝连接，并分别提示「密钥已变化，请确认主机身份后更新 known_hosts」「无法读取 known_hosts」等中文原因；首次连接的主机仍按 TOFU 写入 `known_hosts`。
+- **只读模式仍可调用危险函数**：只读连接此前只校验首关键字与禁用词，`SELECT pg_read_file(...)`、`pg_ls_dir`、`lo_export`、`dblink(...)`、MySQL `LOAD_FILE`、SQLite `load_extension` / `readfile` 等仍可读写服务器文件或执行管理操作；新增函数调用级检测，识别引号与 schema 限定、忽略注释与字符串中的同名文本，并覆盖 PostgreSQL 复制 / 备份 / 日志管理与 MySQL `sys_exec` / `sys_eval` 等函数。PRAGMA 同步收紧：`PRAGMA journal_mode(WAL)`、`wal_checkpoint`、`optimize`、`incremental_vacuum` 等写状态 / 维护形式一律拒绝，只放行 `table_info`、`index_list`、`foreign_key_check` 等只读查询。
+
+### 优化
+
+- **连接类型名称与图标**：基础类型的「MySQL / MariaDB」改名为「MySQL」，MariaDB 作为独立内核条目显示自己的海豹图标；深色主题下 MariaDB 官方深青色标志会改用白色剪影，保证 18px 尺寸下可辨识。对话框副标题改为跟随当前选中的类型显示（如「连接 AntDB 数据库」），下拉按钮的无障碍名称包含当前类型。
+- **OceanBase 连接提示**：连接对话框补充 OBProxy 常用端口 2883，说明直连 2881、OBProxy 2883 的区别。
+- **OceanBase 引擎名称统一**：新建表 / 新建对象、字段与索引编辑、外键编辑、服务器活动、数据库导出、执行计划与恢复对话框统一通过共享的 `engineLabel` 显示 `OceanBase`，不再硬编码 `MySQL`；相关对话框与表结构视图透传连接的 flavor，执行计划结果与数据库导出作用域也会带上 flavor。
+- **内核默认端口与导入识别**：选择 TiDB、KingbaseES 等内核后，空端口会按内核默认端口填充，切换类型时只覆盖仍为已知默认值的端口，保留手填端口；mydb JSON 导入导出保留任意内核 flavor，DBeaver / Navicat 导入按已注册内核名称识别连接类型。
+- **测试连接版本信息**：PostgreSQL 协议连接也会返回服务器版本号，成功提示显示版本并自动切换到识别出的内核；MySQL 协议在版本串未命中时继续检查 `SHOW VARIABLES LIKE '%version%'`，覆盖品牌只写在 `version_comment` / 厂商变量里的内核。
+- **国产内核连接提示**：选择 openGauss / GaussDB / Vastbase / MogDB / PanWeiDB / GBase 8c / KingbaseES / HighGo 时，连接对话框提示默认私有 sha256、SM3 认证与当前驱动支持范围，并给出改用 md5 / 标准 scram-sha-256 的处理方向。
+- **连接信息按内核生成**：复制连接信息时，MariaDB 使用 `jdbc:mariadb://`，KingbaseES 使用 `jdbc:kingbase8://` 与 `ksql`，openGauss 使用 `jdbc:opengauss://` 与 `gsql`；其余内核沿用 `jdbc:mysql://` / `jdbc:postgresql://` 与 `mysql` / `psql`，避免生成厂商驱动无法识别的连接串。
+- **启用严格 CSP**：`tauri.conf.json` 从 `csp: null` 改为生产 / 开发两套内容安全策略（`default-src 'self'`、脚本仅允许自身、禁止 `object-src` / `base-uri`，样式保留内联以适配 CodeMirror 运行时样式，开发态额外放行 Vite HMR WebSocket 与 IPC），降低 WebView 被注入脚本后读取连接信息或调用命令的风险。
+- **本机配置文件权限**：连接、分组、查询历史、备份 / 恢复记录、应用设置等 JSON 统一走同一原子写入：Unix 下配置目录 0700、文件 0600，写入后 fsync 再重命名；避免同机其他用户读取连接元数据与 SQL 历史，也降低断电后文件损坏概率。
+- **备份 / 恢复完成后的打开位置**：按钮从 `openPath` 改为 `revealItemInDir`，只会在 Finder 中定位文件而不会直接启动；同时修正 `opener` 权限只授予了「在文件夹中显示」、原调用必然失败的问题。
+- **TLS 默认与证书提示**：新建 MySQL / PostgreSQL 连接默认「优先使用 TLS」；连接对话框提示「优先使用 / 必须使用」只加密、不校验证书，生产环境应选择「完整验证」并填写 CA；Redis / MongoDB 提示使用系统根证书校验服务器证书与主机名，Redis 暂不支持自定义 CA。
+- **AI Base URL 明文传输提示**：AI 设置里 Base URL 为非回环地址且使用 `http://` 时显示警告，说明 API Key、SQL 与数据库上下文会以明文在网络上传输，建议改用 HTTPS；本机 Ollama 等回环地址不受影响。
+- **高级复制默认启用公式防护**：复制为 CSV / TSV 等分隔格式时默认勾选「Excel 防护」，已有用户显式关闭的配置保持不变，仍可在复制对话框中逐次调整。
+
+### 内部
+
+- **数据库图标资源**：新增 17 个品牌图标资源（MariaDB、TiDB 分别来自 Devicon 与 Simple Icons，其余取自厂商官网后裁剪、缩放并处理透明背景），来源、许可与商标说明写入 `src/assets/drivers/LICENSE`；`DriverIcon` 扩展 flavor 映射，`DriverIcon.vue` 增加 `data-flavor` 标记供主题样式使用。
+- **连接校验**：后端 `validate_config` 按 flavor 补全 OceanBase 默认端口 2881，非 MySQL 驱动或未知 flavor 自动清空；新增 flavor 默认端口与作用域的单元测试。
+- **测试连接返回值**：`test_connection` 改为返回 `TestConnectionInfo`（flavor / version，非 MySQL 驱动为空），版本识别逻辑新增单元测试。
+- **OceanBase 后端适配**：MySQL 驱动的导出字面量拆分为「服务器已生成字面量 / 原始文本 / 十六进制」三种模式，新增 `engineLabel` 与 `flavor_warning` 共享函数；`ExplainResult`、`TransferResult`、`SchemaDiff` 增加 flavor / warnings 字段并同步 TypeScript 类型；MySQL dump 表达式与客户端转义新增 OceanBase 分支单元测试。
+- **内核注册表**：后端新增 `src-tauri/src/flavor.rs`、前端新增 `src/lib/flavors.ts`，集中维护内核 id、显示名、协议驱动、默认端口与版本标记，检测、校验、默认端口和下拉分组都从注册表生成；后端单元测试覆盖 MySQL / PostgreSQL 两族内核识别、驱动作用域与默认端口。GBase 8a 因服务端不支持 `COM_STMT_PREPARE`、sqlx 元数据查询无法执行而暂不注册，代码内保留说明。
+- **PG 字段补全元数据索引**：`scope_columns` 的查询同时返回注释、自增与主键三列，映射时整体错位，导致补全元数据里注释恒为空、主键标记实际读的是自增；按查询顺序改为注释 6、自增 7、主键 8，并补充内核系统模式过滤的单元测试。
+- **SQL 方言词法辅助**：`db/mod.rs` 新增 `mysql_dash_comment` 与 `is_e_string`，供只读分类、脚本切分与条件更新 WHERE 校验共用；补充 `SELECT INTO`、方言注释 / 转义、`E'...'` 与 MySQL `--` 规则的回归测试。
+- **CSV 公式防护共享实现**：新增 `src-tauri/src/csv_guard.rs` 与 `src/lib/csv-safety.ts`，前后端使用同一规则（只处理文本、跳过纯数字 / 电话号）；`export_table_rows` 与 `export_object` 新增 `formula_guard` 参数（缺省为开启），前端各导出入口统一从设置读取。补充公式载荷、电话号 / 负数保持、JSON 数字不处理的单元测试。
+- **SQLite 依赖安全升级**：`sqlx` 0.9.0 → 0.9.1（放宽 SQLite 依赖上限）、`libsqlite3-sys` 0.37.0 → 0.40.0（随附 SQLite 3.54.1），修复 CVE-2026-119375：打开页大小不一致的数据库与同级 `-wal` 文件时，普通查询可能返回未初始化的页缓存内存（本地攻击，需诱导用户打开文件），对以「打开用户提供的数据库文件」为主要用途的客户端意义直接。
+- **SSH 依赖安全升级**：`russh` 0.65.1 → 0.65.4、`ssh-key` 0.7.0-rc.11 → 0.7.0-rc.12，`rsa` 0.10.0-rc.18 → 0.10.0（修复 CVE-2023-49092 Marvin 计时侧信道）、`curve25519-dalek` 5.0.0 → 5.1.0（修复 AVX-512 后端的标量乘算术错误）；SSH 隧道与密钥处理行为不变。
+- **Tauri / URL 依赖安全升级**：`cookie` 0.18.2 → 0.18.3（CVE-2026-140014，fork 进程中私有 cookie nonce 可能重复）、`url` 2.5.8 → 2.5.9（GHSA-hrj5-67jp-wqp9，嵌套 `blob:` URL 触发 `Url::origin()` 栈溢出）、`form_urlencoded` 1.2.3。
+- **依赖审计基线**：用 OSV.dev（含 RustSec）对 749 个 registry crate 全量扫描并复核；升级后剩余告警仅为 unmaintained 信息类（`chrono`、`proc-macro-error`、`zbus_names` / `zvariant` / `zvariant_derive`）与仅 Linux GTK / D-Bus 使用的 `glib`，macOS / Windows 发布产物不包含后者，无已知可利用漏洞残留。
+
 ## [0.14.0] - 2026-12-01
 
 - **开发流程**：新增仓库级 `CLAUDE.md`，约定每次改动（含 VS Code 扩展里的 Claude 会话）完成即写入本文件 `[Unreleased]`，并在「合并代码」前核对覆盖本次全部改动；解决跨入口改动只在合并时补记、容易遗漏的问题。版本号规则不变，普通提交仍不提升版本。

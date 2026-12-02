@@ -430,6 +430,7 @@ pub async fn export_object(
     limit: Option<u64>,
     with_header: Option<bool>,
     operation_id: Option<String>,
+    formula_guard: Option<bool>,
 ) -> Result<u64, String> {
     ensure_table(&name)?;
     if path.trim().is_empty() {
@@ -463,6 +464,7 @@ pub async fn export_object(
         &path,
         limit,
         with_header.unwrap_or(true),
+        formula_guard.unwrap_or(true),
         &cancel,
     )
     .await;
@@ -494,6 +496,7 @@ async fn export_stream(
     path: &str,
     limit: Option<u64>,
     with_header: bool,
+    formula_guard: bool,
     cancel: &AtomicBool,
 ) -> Result<u64, String> {
     let columns = driver.list_columns(name).await?;
@@ -515,7 +518,9 @@ async fn export_stream(
             let mut writer = csv::WriterBuilder::new().from_writer(out);
             if with_header {
                 writer
-                    .write_record(columns.iter().map(|column| column.name.as_str()))
+                    .write_record(columns.iter().map(|column| {
+                        crate::csv_guard::guard_plain_text(&column.name, formula_guard)
+                    }))
                     .map_err(|error| format!("写入 CSV 表头失败: {error}"))?;
             }
             let count = driver
@@ -524,7 +529,10 @@ async fn export_stream(
                         return Err("导出已取消".to_string());
                     }
                     writer
-                        .write_record(row.iter().map(csv_cell))
+                        .write_record(
+                            row.iter()
+                                .map(|value| csv_cell(value, formula_guard)),
+                        )
                         .map_err(|error| format!("写入 CSV 行失败: {error}"))?;
                     Ok(())
                 })
@@ -804,7 +812,23 @@ pub async fn table_maintenance(
     } else {
         None
     };
-    let result = driver.execute(&sql, 1).await?;
+    let result = driver.execute(&sql, 1).await.map_err(|error| {
+        // Distributed MySQL kernels (TDSQL / GoldenDB) reject DELETE without
+        // a WHERE clause; point at the truncate action instead of failing
+        // with a bare server error.
+        let lower = error.to_ascii_lowercase();
+        if action == "empty"
+            && driver_kind == "mysql"
+            && (lower.contains("without where")
+                || lower.contains("where condition")
+                || lower.contains("unsupported")
+                || lower.contains("not support"))
+        {
+            format!("{error}（该内核不支持不带 WHERE 的 DELETE，请改用「截断表」）")
+        } else {
+            error
+        }
+    })?;
 
     if driver_kind == "sqlite" && action == "truncate" {
         // Reset AUTOINCREMENT counters when sqlite_sequence exists; ignore
@@ -1169,12 +1193,8 @@ fn ensure_table(table: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn csv_cell(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
+fn csv_cell(value: &Value, formula_guard: bool) -> String {
+    crate::csv_guard::csv_text(value, formula_guard)
 }
 
 fn export_identifier(name: &str, mysql: bool) -> String {

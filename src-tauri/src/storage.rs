@@ -30,23 +30,9 @@ pub fn load_connections(app: &AppHandle) -> Result<Vec<ConnectionConfig>, String
 
 pub fn save_connections(app: &AppHandle, connections: &[ConnectionConfig]) -> Result<(), String> {
     let path = connections_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
-    }
-
     let raw = serde_json::to_string_pretty(connections)
         .map_err(|error| format!("序列化连接配置失败: {error}"))?;
-    let temp_path = path.with_extension("json.tmp");
-
-    fs::write(&temp_path, raw).map_err(|error| format!("写入连接配置失败: {error}"))?;
-
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(&path).map_err(|error| format!("替换连接配置失败: {error}"))?;
-    }
-
-    fs::rename(&temp_path, &path).map_err(|error| format!("保存连接配置失败: {error}"))?;
-    Ok(())
+    crate::settings::write_json_atomic(&path, &raw, "连接配置")
 }
 
 pub fn groups_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -79,25 +65,11 @@ pub fn load_groups(app: &AppHandle) -> Result<Vec<ConnectionGroup>, String> {
 
 pub fn save_groups(app: &AppHandle, groups: &[ConnectionGroup]) -> Result<(), String> {
     let path = groups_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
-    }
-
     let file = GroupsFile {
         version: 1,
         groups: groups.to_vec(),
     };
     let raw = serde_json::to_string_pretty(&file)
         .map_err(|error| format!("序列化分组配置失败: {error}"))?;
-    let temp_path = path.with_extension("json.tmp");
-
-    fs::write(&temp_path, raw).map_err(|error| format!("写入分组配置失败: {error}"))?;
-
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(&path).map_err(|error| format!("替换分组配置失败: {error}"))?;
-    }
-
-    fs::rename(&temp_path, &path).map_err(|error| format!("保存分组配置失败: {error}"))?;
-    Ok(())
+    crate::settings::write_json_atomic(&path, &raw, "分组配置")
 }

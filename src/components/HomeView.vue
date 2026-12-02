@@ -237,7 +237,11 @@ function objectKindLabel(kind: string): string {
                   :style="{ background: item.connection.color }"
                   aria-hidden="true"
                 ></span>
-                <DriverIcon :driver="item.connection.driver" :size="18" />
+                <DriverIcon
+                  :driver="item.connection.driver"
+                  :flavor="item.connection.flavor"
+                  :size="18"
+                />
                 <span class="home-conn-body">
                   <span class="home-conn-name">
                     <span
@@ -321,7 +325,11 @@ function objectKindLabel(kind: string): string {
                   :style="{ background: item.connection.color }"
                   aria-hidden="true"
                 ></span>
-                <DriverIcon :driver="item.connection.driver" :size="18" />
+                <DriverIcon
+                  :driver="item.connection.driver"
+                  :flavor="item.connection.flavor"
+                  :size="18"
+                />
                 <span class="home-conn-body">
                   <span class="home-conn-name">
                     <span

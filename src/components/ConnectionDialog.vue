@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import DriverIcon from "./DriverIcon.vue";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
+import {
+  FLAVOR_PORTS,
+  MYSQL_FLAVORS,
+  POSTGRES_FLAVORS,
+  defaultDatabaseFor,
+  defaultPortFor,
+  flavorOption,
+} from "../lib/flavors";
 import type { ConnectionConfig, Driver, SshAuth, SslMode } from "../lib/types";
 
 const props = defineProps<{
@@ -27,18 +36,13 @@ const emit = defineEmits<{
 
 const palette = ["#58a6ff", "#3fb950", "#d29922", "#f85149", "#bc8cff", "#39c5cf"];
 
-function defaultPort(driver: Driver): number {
-  if (driver === "mysql") return 3306;
-  if (driver === "postgres") return 5432;
-  if (driver === "redis") return 6379;
-  if (driver === "mongodb") return 27017;
-  return 0;
-}
+type ConnectionType = string;
 
 const form = reactive<{
   id: string;
   name: string;
   driver: Driver;
+  flavor: string;
   group: string;
   color: string;
   file: string;
@@ -70,6 +74,7 @@ const form = reactive<{
   id: "",
   name: "",
   driver: "mysql",
+  flavor: "",
   group: "",
   color: palette[0],
   file: "",
@@ -98,6 +103,217 @@ const form = reactive<{
   saveSshPassword: true,
   readOnly: false,
 });
+
+// Protocol-compatible vendors (OceanBase, TiDB, KingbaseES, …) are offered as
+// their own connection types but reuse the MySQL / PostgreSQL driver; `flavor`
+// only changes the label, icon, port default and compatibility guards.
+const connectionType = computed<ConnectionType>({
+  get: () => form.flavor || form.driver,
+  set: (value) => {
+    const option = flavorOption(value);
+    form.driver = option?.driver ?? (value as Driver);
+    form.flavor = option?.id ?? "";
+  },
+});
+
+// Native <option> cannot render images, so the type picker is a custom
+// listbox that shows each vendor's icon.
+interface TypeChoice {
+  id: string;
+  label: string;
+  driver: Driver;
+  flavor: string;
+}
+
+const BASE_TYPE_CHOICES: TypeChoice[] = [
+  { id: "mysql", label: "MySQL", driver: "mysql", flavor: "" },
+  { id: "postgres", label: "PostgreSQL", driver: "postgres", flavor: "" },
+  { id: "mongodb", label: "MongoDB", driver: "mongodb", flavor: "" },
+  { id: "redis", label: "Redis", driver: "redis", flavor: "" },
+  { id: "sqlite", label: "SQLite", driver: "sqlite", flavor: "" },
+];
+
+const typeGroups = computed(() => [
+  { label: "基础类型", items: BASE_TYPE_CHOICES },
+  {
+    label: "MySQL 协议兼容",
+    items: MYSQL_FLAVORS.map((item) => ({
+      id: item.id,
+      label: item.optionLabel,
+      driver: item.driver,
+      flavor: item.id,
+    })),
+  },
+  {
+    label: "PostgreSQL 协议兼容",
+    items: POSTGRES_FLAVORS.map((item) => ({
+      id: item.id,
+      label: item.optionLabel,
+      driver: item.driver,
+      flavor: item.id,
+    })),
+  },
+]);
+
+const typeChoices = computed(() =>
+  typeGroups.value.flatMap((group) => group.items),
+);
+const connectionTypeLabel = computed(
+  () =>
+    typeChoices.value.find((item) => item.id === connectionType.value)
+      ?.label ?? connectionType.value,
+);
+
+const typeMenuOpen = ref(false);
+const typeActiveId = ref("");
+const typeMenuStyle = ref<Record<string, string>>({});
+const typePicker = ref<HTMLElement | null>(null);
+const typeTrigger = ref<HTMLButtonElement | null>(null);
+const typeMenu = ref<HTMLElement | null>(null);
+
+function openTypeMenu() {
+  if (typeMenuOpen.value) return;
+  typeActiveId.value = connectionType.value;
+  typeMenuOpen.value = true;
+  attachTypeMenuListeners();
+  void nextTick(() => {
+    positionTypeMenu();
+    typeMenu.value?.focus();
+    scrollTypeActiveIntoView();
+  });
+}
+
+function closeTypeMenu(refocus: boolean) {
+  if (!typeMenuOpen.value) return;
+  typeMenuOpen.value = false;
+  typeActiveId.value = "";
+  detachTypeMenuListeners();
+  if (refocus) void nextTick(() => typeTrigger.value?.focus());
+}
+
+function toggleTypeMenu() {
+  if (typeMenuOpen.value) {
+    closeTypeMenu(false);
+  } else {
+    openTypeMenu();
+  }
+}
+
+function selectType(id: string) {
+  if (!id) return;
+  connectionType.value = id;
+  closeTypeMenu(true);
+}
+
+function positionTypeMenu() {
+  const trigger = typeTrigger.value;
+  if (!trigger) return;
+  const rect = trigger.getBoundingClientRect();
+  const width = Math.min(
+    Math.max(rect.width, 320),
+    Math.max(240, window.innerWidth - 16),
+  );
+  const left = Math.min(
+    Math.max(8, rect.left),
+    Math.max(8, window.innerWidth - width - 8),
+  );
+  const style: Record<string, string> = {
+    left: `${left}px`,
+    width: `${width}px`,
+  };
+  const spaceBelow = window.innerHeight - rect.bottom - 8;
+  const spaceAbove = rect.top - 8;
+  if (spaceBelow >= 300 || spaceBelow >= spaceAbove) {
+    style.top = `${rect.bottom + 4}px`;
+    style.maxHeight = `${Math.min(420, Math.max(160, spaceBelow))}px`;
+  } else {
+    style.bottom = `${window.innerHeight - rect.top + 4}px`;
+    style.maxHeight = `${Math.min(420, Math.max(160, spaceAbove))}px`;
+  }
+  typeMenuStyle.value = style;
+}
+
+function scrollTypeActiveIntoView() {
+  void nextTick(() => {
+    typeMenu.value
+      ?.querySelector<HTMLElement>(".type-menu-item.active")
+      ?.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function onTypeMenuKeydown(event: KeyboardEvent) {
+  const items = typeChoices.value;
+  if (!items.length) return;
+  const index = items.findIndex((item) => item.id === typeActiveId.value);
+  const moveTo = (next: number) => {
+    const normalized = (next + items.length) % items.length;
+    typeActiveId.value = items[normalized].id;
+    scrollTypeActiveIntoView();
+  };
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    moveTo(index < 0 ? 0 : index + 1);
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    moveTo(index < 0 ? items.length - 1 : index - 1);
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    moveTo(0);
+  } else if (event.key === "End") {
+    event.preventDefault();
+    moveTo(items.length - 1);
+  } else if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    selectType(typeActiveId.value);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeTypeMenu(true);
+  } else if (event.key === "Tab") {
+    closeTypeMenu(false);
+  }
+}
+
+function onTypeDocumentPointerDown(event: PointerEvent) {
+  const target = event.target as Node | null;
+  if (!target) return;
+  if (typePicker.value?.contains(target) || typeMenu.value?.contains(target)) {
+    return;
+  }
+  closeTypeMenu(false);
+}
+
+function onTypeWindowResize() {
+  if (typeMenuOpen.value) positionTypeMenu();
+}
+
+function onTypeDocumentScroll(event: Event) {
+  const target = event.target;
+  if (target instanceof Node && typeMenu.value?.contains(target)) return;
+  closeTypeMenu(false);
+}
+
+let typeMenuListeners = false;
+
+function attachTypeMenuListeners() {
+  if (typeMenuListeners) return;
+  typeMenuListeners = true;
+  document.addEventListener("pointerdown", onTypeDocumentPointerDown, true);
+  document.addEventListener("scroll", onTypeDocumentScroll, true);
+  window.addEventListener("resize", onTypeWindowResize);
+}
+
+function detachTypeMenuListeners() {
+  if (!typeMenuListeners) return;
+  typeMenuListeners = false;
+  document.removeEventListener("pointerdown", onTypeDocumentPointerDown, true);
+  document.removeEventListener("scroll", onTypeDocumentScroll, true);
+  window.removeEventListener("resize", onTypeWindowResize);
+}
+
+// Skip default-port rewrites while populating the form from an existing
+// connection, so custom ports survive editing.
+let populatingForm = false;
 
 const testing = ref(false);
 const testMessage = ref("");
@@ -161,16 +377,18 @@ watch(
     if (!open) return;
     error.value = "";
     testMessage.value = "";
+    populatingForm = true;
 
     if (editing) {
       form.id = editing.id;
       form.name = editing.name;
       form.driver = editing.driver;
+      form.flavor = editing.flavor ?? "";
       form.group = editing.group;
       form.color = editing.color || palette[0];
       form.file = editing.file;
       form.host = editing.host || "127.0.0.1";
-      form.port = editing.port || defaultPort(editing.driver);
+      form.port = editing.port || defaultPortFor(editing.driver, editing.flavor);
       form.username = editing.username;
       form.password = "";
       form.database = editing.database;
@@ -204,6 +422,7 @@ watch(
       form.id = "";
       form.name = "";
       form.driver = "mysql";
+      form.flavor = "";
       form.group = props.defaultGroup ?? "";
       form.color = palette[0];
       form.file = "";
@@ -215,7 +434,10 @@ watch(
       form.mongoAuthSource = "admin";
       form.mongoUriMode = false;
       form.mongoUri = "";
-      form.sslMode = "disabled";
+      // Encrypt remote MySQL / PostgreSQL connections when the server
+      // supports TLS; fall back automatically when it does not. Redis and
+      // MongoDB TLS stays opt-in because their UI only offers strict modes.
+      form.sslMode = "preferred";
       form.sslCaPath = "";
       form.sslClientCertPath = "";
       form.sslClientKeyPath = "";
@@ -236,36 +458,35 @@ watch(
       mongoUriDirty.value = false;
     }
     modeSnapshot.value = modeFieldsSnapshot();
+    void nextTick(() => {
+      populatingForm = false;
+    });
   },
   { immediate: true },
 );
 
+function defaultSslModeFor(type: string): SslMode {
+  return type === "redis" || type === "mongodb" || type === "sqlite"
+    ? "disabled"
+    : "preferred";
+}
+
 watch(
-  () => form.driver,
-  (driver) => {
-    if (
-      driver === "mysql" &&
-      (!form.port || form.port === 0 || form.port === 6379 || form.port === 5432 || form.port === 27017)
-    ) {
-      form.port = 3306;
-    }
-    if (
-      driver === "postgres" &&
-      (!form.port || form.port === 0 || form.port === 3306 || form.port === 6379 || form.port === 27017)
-    ) {
-      form.port = 5432;
-    }
-    if (driver === "redis") {
-      if (!form.port || form.port === 0 || form.port === 3306 || form.port === 5432 || form.port === 27017) {
-        form.port = 6379;
+  () => connectionType.value,
+  (type, previous) => {
+    if (!populatingForm) {
+      if (!form.id && form.sslMode === defaultSslModeFor(previous)) {
+        form.sslMode = defaultSslModeFor(type);
+      } else if (form.sslMode === "preferred" && defaultSslModeFor(type) === "disabled") {
+        form.sslMode = "disabled";
       }
-      if (!form.database.trim()) form.database = "0";
-    }
-    if (driver === "mongodb") {
-      if (!form.port || form.port === 0 || form.port === 3306 || form.port === 5432 || form.port === 6379) {
-        form.port = 27017;
+      if (!form.port || FLAVOR_PORTS.includes(form.port)) {
+        form.port = defaultPortFor(form.driver, form.flavor);
       }
-      if (!form.mongoAuthSource.trim()) form.mongoAuthSource = "admin";
+      if (type === "redis" && !form.database.trim()) form.database = "0";
+      if (type === "mongodb" && !form.mongoAuthSource.trim()) {
+        form.mongoAuthSource = "admin";
+      }
     }
     // Changing the database type resets the form defaults; do not treat those
     // automatic changes as unsaved user input for the connection-method prompt.
@@ -366,9 +587,13 @@ async function clearMongoUriSecret() {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (props.open && event.key === "Escape") {
-    emit("close");
+  if (!props.open || event.key !== "Escape") return;
+  // Escape closes the type picker first; only the next Escape closes the dialog.
+  if (typeMenuOpen.value) {
+    closeTypeMenu(true);
+    return;
   }
+  emit("close");
 }
 
 watch(
@@ -378,6 +603,7 @@ watch(
       document.addEventListener("keydown", onKeydown);
     } else {
       document.removeEventListener("keydown", onKeydown);
+      closeTypeMenu(false);
     }
   },
   { immediate: true },
@@ -385,6 +611,7 @@ watch(
 
 onBeforeUnmount(() => {
   document.removeEventListener("keydown", onKeydown);
+  detachTypeMenuListeners();
 });
 
 function toConfig(): ConnectionConfig {
@@ -392,11 +619,12 @@ function toConfig(): ConnectionConfig {
     id: form.id,
     name: form.name.trim(),
     driver: form.driver,
+    flavor: form.flavor || undefined,
     group: form.group.trim(),
     color: form.color,
     file: form.file.trim(),
     host: form.host.trim(),
-    port: Number(form.port) || defaultPort(form.driver),
+    port: Number(form.port) || defaultPortFor(form.driver, form.flavor),
     username: form.username.trim(),
     database: form.database.trim(),
     mongoAuthSource: form.mongoAuthSource.trim(),
@@ -573,17 +801,34 @@ async function test() {
 
   testing.value = true;
   try {
-    await api.testConnection(
+    const info = await api.testConnection(
       toConfig(),
       form.password || undefined,
       currentMongoUriSecret(),
       form.sshPassword || undefined,
       form.sshKeyPassphrase || undefined,
     );
-    testMessage.value =
-      form.driver === "mongodb" && form.mongoUriMode
-        ? "连接成功 · TLS / SRV 由连接串控制"
-        : "连接成功";
+    const detected = flavorOption(info.flavor);
+    if (detected) {
+      const switched = connectionType.value !== detected.id;
+      if (switched) {
+        // Keep the port that was just verified; the type watcher would
+        // otherwise rewrite known ports to the detected engine's default.
+        populatingForm = true;
+        connectionType.value = detected.id;
+        void nextTick(() => {
+          populatingForm = false;
+        });
+      }
+      testMessage.value = `连接成功 · 检测到 ${detected.label}${
+        info.version ? `（${info.version}）` : ""
+      }${switched ? `，已切换为 ${detected.label} 类型` : ""}`;
+    } else {
+      testMessage.value =
+        form.driver === "mongodb" && form.mongoUriMode
+          ? "连接成功 · TLS / SRV 由连接串控制"
+          : "连接成功";
+    }
   } catch (reason) {
     error.value = String(reason);
   } finally {
@@ -647,13 +892,11 @@ function submit() {
             {{
               form.driver === "sqlite"
                 ? "连接本地 SQLite 数据库"
-                : form.driver === "postgres"
-                  ? "连接 PostgreSQL 数据库"
-                  : form.driver === "redis"
-                    ? "连接 Redis 服务器"
-                    : form.driver === "mongodb"
-                      ? "连接 MongoDB 服务器"
-                      : "连接 MySQL / MariaDB 数据库"
+                : form.driver === "redis"
+                  ? "连接 Redis 服务器"
+                  : form.driver === "mongodb"
+                    ? "连接 MongoDB 服务器"
+                    : `连接 ${connectionTypeLabel} 数据库`
             }}
           </p>
         </div>
@@ -668,15 +911,83 @@ function submit() {
             连接名称
             <input v-model="form.name" placeholder="例如：本地开发库" />
           </label>
-          <label>
+          <label class="type-field">
             数据库类型
-            <select v-model="form.driver">
-              <option value="mysql">🐬 MySQL / MariaDB</option>
-              <option value="postgres">PostgreSQL</option>
-              <option value="mongodb">MongoDB</option>
-              <option value="redis">Redis</option>
-              <option value="sqlite">SQLite</option>
-            </select>
+            <div ref="typePicker" class="type-picker">
+              <button
+                ref="typeTrigger"
+                type="button"
+                class="type-trigger"
+                :class="{ open: typeMenuOpen }"
+                :title="connectionTypeLabel"
+                :aria-label="`数据库类型：${connectionTypeLabel}`"
+                aria-haspopup="listbox"
+                :aria-expanded="typeMenuOpen"
+                @click="toggleTypeMenu"
+                @keydown.down.prevent="openTypeMenu"
+                @keydown.up.prevent="openTypeMenu"
+              >
+                <DriverIcon
+                  :driver="form.driver"
+                  :flavor="form.flavor"
+                  :size="18"
+                />
+                <span class="type-trigger-label">{{
+                  connectionTypeLabel
+                }}</span>
+                <Icon
+                  name="chevron-down"
+                  :size="14"
+                  class="type-trigger-chevron"
+                />
+              </button>
+              <Teleport to="body">
+                <div
+                  v-if="typeMenuOpen"
+                  ref="typeMenu"
+                  class="type-menu"
+                  role="listbox"
+                  tabindex="-1"
+                  aria-label="数据库类型"
+                  :aria-activedescendant="
+                    typeActiveId ? `type-option-${typeActiveId}` : undefined
+                  "
+                  :style="typeMenuStyle"
+                  @keydown="onTypeMenuKeydown"
+                >
+                  <template v-for="group in typeGroups" :key="group.label">
+                    <div class="type-menu-group">{{ group.label }}</div>
+                    <button
+                      v-for="choice in group.items"
+                      :id="`type-option-${choice.id}`"
+                      :key="choice.id"
+                      type="button"
+                      role="option"
+                      class="type-menu-item"
+                      :class="{
+                        active: choice.id === typeActiveId,
+                        selected: choice.id === connectionType,
+                      }"
+                      :aria-selected="choice.id === connectionType"
+                      @mouseenter="typeActiveId = choice.id"
+                      @click="selectType(choice.id)"
+                    >
+                      <DriverIcon
+                        :driver="choice.driver"
+                        :flavor="choice.flavor"
+                        :size="18"
+                      />
+                      <span class="type-menu-label">{{ choice.label }}</span>
+                      <Icon
+                        v-if="choice.id === connectionType"
+                        name="check"
+                        :size="14"
+                      />
+                    </button>
+                  </template>
+                </div>
+              </Teleport>
+            </div>
           </label>
 
           <div v-if="form.driver === 'mongodb'" class="span-2 uri-mode-row">
@@ -762,7 +1073,15 @@ function submit() {
               <input
                 v-model="form.username"
                 autocomplete="username"
-                :placeholder="form.driver === 'mongodb' ? '留空表示无认证' : form.driver === 'redis' ? '留空使用 default' : 'root'"
+                :placeholder="
+                  form.driver === 'mongodb'
+                    ? '留空表示无认证'
+                    : form.driver === 'redis'
+                      ? '留空使用 default'
+                      : form.flavor === 'oceanbase'
+                        ? 'root@租户名'
+                        : 'root'
+                "
               />
             </label>
             <label>
@@ -788,13 +1107,33 @@ function submit() {
                   form.driver === 'redis'
                     ? '0'
                     : form.driver === 'postgres'
-                      ? '留空使用 postgres'
+                      ? `留空使用 ${defaultDatabaseFor(form.driver, form.flavor) ?? 'postgres'}`
                       : form.driver === 'mongodb'
                         ? '留空使用 admin'
                         : '留空使用 mysql'
                 "
               />
             </label>
+            <p v-if="form.flavor === 'oceanbase'" class="hint span-2">
+              OceanBase 使用 MySQL 兼容模式连接，直连默认端口 2881，经 OBProxy 连接通常使用 2883；用户名通常包含租户，例如 root@租户名。Oracle 模式暂不支持。
+            </p>
+            <p
+              v-if="
+                [
+                  'opengauss',
+                  'gaussdb',
+                  'vastbase',
+                  'mogdb',
+                  'panweidb',
+                  'gbase8c',
+                  'kingbase',
+                  'highgo',
+                ].includes(form.flavor)
+              "
+              class="hint span-2"
+            >
+              openGauss 系默认使用私有 sha256 认证，金仓 / 瀚高安全版可能启用 SM3；当前驱动仅支持 md5 与标准 SCRAM-SHA-256。若测试连接提示认证失败，请让 DBA 改用 md5 / scram-sha-256 并重设密码。
+            </p>
             <label v-if="form.driver === 'mongodb'">
               认证数据库（authSource）
               <input v-model="form.mongoAuthSource" placeholder="admin" />
@@ -817,6 +1156,25 @@ function submit() {
                 </template>
               </select>
             </label>
+            <p
+              v-if="
+                form.driver !== 'redis' &&
+                form.driver !== 'mongodb' &&
+                (form.sslMode === 'preferred' || form.sslMode === 'required')
+              "
+              class="hint span-2"
+            >
+              「优先使用 / 必须使用」只加密连接、不校验证书，无法防御中间人攻击；生产环境建议选择「完整验证」并填写 CA 证书。
+            </p>
+            <p
+              v-else-if="
+                (form.driver === 'redis' || form.driver === 'mongodb') &&
+                form.sslMode !== 'disabled'
+              "
+              class="hint span-2"
+            >
+              TLS 会使用系统根证书校验服务器证书与主机名；Redis 暂不支持自定义 CA。
+            </p>
             <template
               v-if="
                 form.driver !== 'redis' &&

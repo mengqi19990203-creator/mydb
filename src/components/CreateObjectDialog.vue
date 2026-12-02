@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
+import { engineLabel } from "../lib/driver";
 import type { Driver, TableInfo } from "../lib/types";
 
 type ObjectKind = "view" | "procedure" | "function" | "trigger";
@@ -11,6 +12,7 @@ const props = defineProps<{
   open: boolean;
   connectionId: string;
   driver: Driver;
+  flavor?: string;
   kind: ObjectKind;
   scopeLabel: string;
   tables: TableInfo[];
@@ -201,7 +203,7 @@ async function execute() {
       <header class="modal-header">
         <div>
           <h2>新建{{ kindLabel }}</h2>
-          <p>{{ scopeLabel }} · {{ driver === "mysql" ? "MySQL" : driver === "postgres" ? "PostgreSQL" : "SQLite" }}</p>
+          <p>{{ scopeLabel }} · {{ engineLabel(driver, flavor) }}</p>
         </div>
         <button class="icon-button" title="关闭" @click="emit('close')">
           <Icon name="close" />
