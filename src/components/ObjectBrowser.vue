@@ -29,6 +29,8 @@ const props = defineProps<{
   locateReason?: string;
   locateScope?: boolean;
   readOnly?: boolean;
+  connectionName?: string;
+  production?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -653,6 +655,8 @@ watch(
                       :key="categoryKey"
                       :connection-id="connectionId"
                       :read-only="readOnly"
+                      :connection-name="connectionName"
+                      :production="production"
                       :driver="driver"
                       :tables="tables"
                       :search="search"
@@ -685,6 +689,8 @@ watch(
               :key="categoryKey"
               :connection-id="connectionId"
                       :read-only="readOnly"
+              :connection-name="connectionName"
+              :production="production"
               :driver="driver"
               :tables="tables"
               :search="search"
@@ -715,6 +721,8 @@ watch(
           :key="categoryKey"
           :connection-id="connectionId"
                       :read-only="readOnly"
+          :connection-name="connectionName"
+          :production="production"
           :driver="driver"
           :tables="tables"
           :search="search"

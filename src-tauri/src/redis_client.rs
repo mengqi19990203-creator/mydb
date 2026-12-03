@@ -131,11 +131,12 @@ pub fn database_index(config: &ConnectionConfig) -> Result<i64, String> {
         })
 }
 
-pub fn tls_enabled(config: &ConnectionConfig) -> bool {
-    matches!(
-        config.ssl_mode.trim().to_ascii_lowercase().as_str(),
-        "required" | "preferred"
-    )
+fn tls_enabled(config: &ConnectionConfig) -> Result<bool, String> {
+    match config.ssl_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "disabled" => Ok(false),
+        "required" | "preferred" => Ok(true),
+        other => Err(format!("Redis 不支持的 SSL 模式: {other}")),
+    }
 }
 
 pub async fn connect(
@@ -145,7 +146,7 @@ pub async fn connect(
     password: Option<&str>,
 ) -> Result<MultiplexedConnection, String> {
     let username = config.username.trim();
-    let addr = if tls_enabled(config) {
+    let addr = if tls_enabled(config)? {
         ConnectionAddr::TcpTls {
             host: host.to_string(),
             port,
@@ -1173,8 +1174,21 @@ fn parse_slowlog_entries(value: &redis::Value) -> Vec<RedisSlowlogEntry> {
 mod tests {
     use super::{
         format_value, parse_cluster_enabled, parse_command, parse_keyspace, parse_slowlog_entries,
-        RedisSlowlogEntry,
+        tls_enabled, RedisSlowlogEntry,
     };
+
+    #[test]
+    fn tls_mode_rejects_unknown_values() {
+        let mut config = crate::models::ConnectionConfig::default();
+        config.ssl_mode = "disabled".to_string();
+        assert!(!tls_enabled(&config).expect("disabled"));
+        config.ssl_mode = "Required".to_string();
+        assert!(tls_enabled(&config).expect("required"));
+        for value in ["require", "verify-full", "true"] {
+            config.ssl_mode = value.to_string();
+            assert!(tls_enabled(&config).is_err(), "{value} must be rejected");
+        }
+    }
 
     #[test]
     fn parses_quoted_command_arguments() {

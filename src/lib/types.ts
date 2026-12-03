@@ -1,4 +1,5 @@
 export type Driver = "sqlite" | "mysql" | "postgres" | "redis" | "mongodb";
+export type ConnectionEnvironment = "" | "production" | "staging" | "development";
 export type SslMode =
   | "disabled"
   | "preferred"
@@ -37,6 +38,7 @@ export interface ConnectionConfig {
   saveSshPassword: boolean;
   saveSshKeyPassphrase: boolean;
   readOnly: boolean;
+  environment?: ConnectionEnvironment;
   hasPassword: boolean;
   hasMongoUriSecret?: boolean;
   hasSshPassword: boolean;

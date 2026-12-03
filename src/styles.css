@@ -306,6 +306,30 @@ button:disabled {
   line-height: 15px;
 }
 
+.connection-environment {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 15px;
+}
+
+.connection-environment.production {
+  border-color: rgba(248, 81, 73, 0.5);
+  color: var(--danger);
+}
+
+.connection-environment.staging {
+  border-color: rgba(253, 214, 99, 0.4);
+  color: var(--warning);
+}
+
+.environment-production-hint {
+  color: var(--danger);
+}
+
 .connection-sub {
   color: var(--faint);
   font-size: 11px;
@@ -1552,6 +1576,18 @@ select:disabled {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+.production-banner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-bottom: 1px solid rgba(248, 81, 73, 0.35);
+  background: rgba(248, 81, 73, 0.12);
+  color: var(--danger);
+  font-size: 12px;
 }
 
 .titlebar {
@@ -5085,6 +5121,25 @@ input:focus-visible {
   font-weight: 600;
 }
 
+.environment-badge {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.environment-badge.production {
+  border-color: rgba(248, 81, 73, 0.5);
+  color: var(--danger);
+}
+
+.environment-badge.staging {
+  border-color: rgba(253, 214, 99, 0.4);
+  color: var(--warning);
+}
+
 .layout-button {
   width: 28px;
   padding: 0;
@@ -5189,6 +5244,60 @@ input:focus-visible {
 .about-modal .about-email .link-button {
   padding: 0;
   font-size: 12px;
+}
+
+.update-modal .update-status {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.update-modal .update-status strong {
+  color: var(--text);
+}
+
+.update-modal .update-notes {
+  max-height: 180px;
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-well);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.update-modal .update-hint {
+  margin: 10px 0 0;
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.update-modal .update-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.update-modal .update-progress {
+  height: 6px;
+  margin: 12px 0 0;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-well);
+}
+
+.update-modal .update-progress span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 120ms ease;
 }
 
 /* ===== 空工作区：主工作区 ===== */
@@ -10175,6 +10284,17 @@ input:focus-visible {
   margin: 5px 18px 12px;
   color: var(--text);
   font-size: 11px;
+}
+
+.mongo-console-confirm-typed {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  color: var(--danger);
+}
+
+.mongo-console-confirm-typed input {
+  padding: 6px 8px;
 }
 
 .mongo-console-confirm .modal-actions {

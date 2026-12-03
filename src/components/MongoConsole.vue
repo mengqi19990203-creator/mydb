@@ -57,6 +57,8 @@ const props = defineProps<{
   collections: MongoCollectionInfo[];
   fields: string[];
   readOnly?: boolean;
+  connectionName?: string;
+  production?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -81,6 +83,12 @@ function setError(message: string) {
 }
 const pendingScript = ref("");
 const confirmChecked = ref(false);
+const confirmTypedName = ref("");
+const confirmAllowed = computed(() => {
+  if (!props.production) return confirmChecked.value;
+  const name = (props.connectionName ?? "").trim();
+  return name !== "" && confirmTypedName.value.trim() === name;
+});
 const runMode = ref<"statement" | "all">("statement");
 const historyOpen = ref(false);
 const history = ref<MongoConsoleHistoryEntry[]>([]);
@@ -445,6 +453,7 @@ function applyResponse(
     confirmations.value = response.confirmations;
     pendingScript.value = script;
     confirmChecked.value = false;
+    confirmTypedName.value = "";
     return;
   }
   outcomes.value = response.outcomes;
@@ -530,11 +539,12 @@ async function run() {
 }
 
 async function confirmRun() {
-  if (!confirmChecked.value || !pendingScript.value) return;
+  if (!confirmAllowed.value || !pendingScript.value) return;
   const script = pendingScript.value;
   confirmations.value = [];
   pendingScript.value = "";
   confirmChecked.value = false;
+  confirmTypedName.value = "";
   await runWith(script, true);
 }
 
@@ -605,21 +615,19 @@ async function copyJson() {
 async function copyTsv() {
   const outcome = currentOutcome.value;
   if (!outcome) return;
+  const formulaGuard = loadCsvFormulaGuard();
+  const cell = (value: unknown) =>
+    guardFormulaText(mongoCellText(value), value, formulaGuard);
   let text = "";
   if (outcome.values.length) {
-    text = ["values", ...outcome.values.map((value) => mongoCellText(value))].join(
-      "\n",
-    );
+    text = ["values", ...outcome.values.map(cell)].join("\n");
   } else if (outcome.documents.length) {
     const fields = mongoFieldUnion(outcome.documents);
-    const header = ["#", ...fields];
+    const header = ["#", ...fields.map((field) => cell(field))];
     const lines = [header.join("\t")];
     outcome.documents.forEach((document, index) => {
       lines.push(
-        [
-          index + 1,
-          ...fields.map((field) => mongoCellText(document[field])),
-        ].join("\t"),
+        [index + 1, ...fields.map((field) => cell(document[field]))].join("\t"),
       );
     });
     text = lines.join("\n");
@@ -935,7 +943,21 @@ defineExpose({
             <code>{{ item.preview }}</code>
           </div>
         </div>
-        <label class="mongo-console-confirm-check">
+        <label
+          v-if="production"
+          class="mongo-console-confirm-check mongo-console-confirm-typed"
+        >
+          <span>
+            生产环境 · {{ connectionName }}：请输入连接名以确认执行
+          </span>
+          <input
+            v-model="confirmTypedName"
+            autocomplete="off"
+            spellcheck="false"
+            :placeholder="connectionName"
+          />
+        </label>
+        <label v-else class="mongo-console-confirm-check">
           <input v-model="confirmChecked" type="checkbox" />
           我确认将影响整个集合或大量文档
         </label>
@@ -943,7 +965,7 @@ defineExpose({
           <button class="button ghost" @click="confirmations = []">取消</button>
           <button
             class="button danger"
-            :disabled="!confirmChecked || running"
+            :disabled="!confirmAllowed || running"
             @click="confirmRun"
           >
             确认并执行

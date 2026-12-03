@@ -27,8 +27,22 @@ function slug(value: string): string {
   return `table-${value.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "")}`;
 }
 
+/// Markdown viewers commonly allow raw HTML. Database object names and
+/// comments are attacker-controlled in a shared database, so neutralize HTML
+/// before they land in the exported document. Entities render as the original
+/// characters, so normal output is unchanged.
+function mdText(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
 function mdCell(value: string): string {
-  return (value || "—").replaceAll("\\", "\\\\").replaceAll("|", "\\|").replace(/\r?\n/g, "<br>");
+  return mdText(value || "—")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("|", "\\|")
+    .replace(/\r?\n/g, "<br>");
 }
 
 function hasAnyRelation(tables: DocsTable[]): boolean {
@@ -43,9 +57,9 @@ export function buildMarkdown(
   const lines: string[] = [
     `# 数据库文档`,
     "",
-    `- 连接：${meta.connectionName}（${meta.driver}）`,
-    `- 数据库 / 模式：${meta.database || "—"}${meta.schema ? ` / ${meta.schema}` : ""}`,
-    `- 生成时间：${meta.generatedAt}`,
+    `- 连接：${mdText(meta.connectionName)}（${mdText(meta.driver)}）`,
+    `- 数据库 / 模式：${mdText(meta.database || "—")}${meta.schema ? ` / ${mdText(meta.schema)}` : ""}`,
+    `- 生成时间：${mdText(meta.generatedAt)}`,
     `- 表 / 视图：${snapshot.tables.length}`,
     "",
   ];
@@ -55,20 +69,20 @@ export function buildMarkdown(
   if (snapshot.failures.length) {
     lines.push("## 读取失败", "");
     for (const failure of snapshot.failures) {
-      lines.push(`- ${failure.name}：${failure.error}`);
+      lines.push(`- ${mdText(failure.name)}：${mdText(failure.error)}`);
     }
     lines.push("");
   }
 
   lines.push("## 目录", "");
   for (const table of snapshot.tables) {
-    lines.push(`- [${table.name}（${kindLabel(table)}）](#${slug(table.name)})`);
+    lines.push(`- [${mdText(table.name)}（${kindLabel(table)}）](#${slug(table.name)})`);
   }
   lines.push("");
 
   for (const table of snapshot.tables) {
     const note = noteOf(notes, table.name);
-    lines.push(`## ${table.name}`, "");
+    lines.push(`## ${mdText(table.name)}`, "");
     lines.push(`类型：${kindLabel(table)}`, "");
     if (note.tableNote.trim()) {
       lines.push("### 本地笔记", "", note.tableNote.trim(), "");
@@ -92,7 +106,7 @@ export function buildMarkdown(
       lines.push("### 索引", "");
       for (const index of table.structure.indexes) {
         lines.push(
-          `- ${index.name}（${index.columns.join(", ")}）${
+          `- ${mdText(index.name)}（${mdText(index.columns.join(", "))}）${
             index.primary ? " · 主键" : index.unique ? " · 唯一" : ""
           }`,
         );
@@ -104,11 +118,11 @@ export function buildMarkdown(
       lines.push("### 外键", "");
       for (const foreignKey of table.structure.foreignKeys) {
         lines.push(
-          `- ${foreignKey.name}：${foreignKey.columns.join(", ")} → ${
-            foreignKey.referencedTable
-          }(${foreignKey.referencedColumns.join(", ")}) · ON DELETE ${
-            foreignKey.onDelete || "—"
-          } · ON UPDATE ${foreignKey.onUpdate || "—"}`,
+          `- ${mdText(foreignKey.name)}：${mdText(foreignKey.columns.join(", "))} → ${
+            mdText(foreignKey.referencedTable)
+          }(${mdText(foreignKey.referencedColumns.join(", "))}) · ON DELETE ${
+            mdText(foreignKey.onDelete || "—")
+          } · ON UPDATE ${mdText(foreignKey.onUpdate || "—")}`,
         );
       }
       lines.push("");
@@ -122,9 +136,9 @@ export function buildMarkdown(
     for (const table of snapshot.tables) {
       for (const foreignKey of table.structure.foreignKeys) {
         lines.push(
-          `- ${table.name}(${foreignKey.columns.join(", ")}) → ${
-            foreignKey.referencedTable
-          }(${foreignKey.referencedColumns.join(", ")})`,
+          `- ${mdText(table.name)}(${mdText(foreignKey.columns.join(", "))}) → ${
+            mdText(foreignKey.referencedTable)
+          }(${mdText(foreignKey.referencedColumns.join(", "))})`,
         );
       }
     }
@@ -192,7 +206,7 @@ ul.toc { columns: 2; padding-left: 20px; font-size: 12px; }
   parts.push('<h2>目录</h2><ul class="toc">');
   for (const table of snapshot.tables) {
     parts.push(
-      `<li><a href="#${slug(table.name)}">${escapeHtml(table.name)}（${kindLabel(table)}）</a></li>`,
+      `<li><a href="#${slug(table.name)}">${escapeHtml(table.name)}（${escapeHtml(kindLabel(table))}）</a></li>`,
     );
   }
   parts.push("</ul>");
@@ -200,7 +214,7 @@ ul.toc { columns: 2; padding-left: 20px; font-size: 12px; }
   for (const table of snapshot.tables) {
     const note = noteOf(notes, table.name);
     parts.push(
-      `<h2 id="${slug(table.name)}">${escapeHtml(table.name)} <small>${kindLabel(table)}</small></h2>`,
+      `<h2 id="${slug(table.name)}">${escapeHtml(table.name)} <small>${escapeHtml(kindLabel(table))}</small></h2>`,
     );
     if (note.tableNote.trim()) {
       parts.push(`<h3>本地笔记</h3><div class="note">${escapeHtml(note.tableNote)}</div>`);

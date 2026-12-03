@@ -77,6 +77,11 @@ pub struct ConnectionConfig {
     /// Read-only connections reject every write at the command layer.
     #[serde(default)]
     pub read_only: bool,
+    /// Environment marker: empty (unset), `production`, `staging` or
+    /// `development`. Production connections get a red banner and require
+    /// typing the connection name before destructive SQL runs.
+    #[serde(default)]
+    pub environment: String,
     // Derived, never persisted
     #[serde(skip)]
     pub has_password: bool,
@@ -128,6 +133,7 @@ impl Default for ConnectionConfig {
             save_ssh_password: false,
             save_ssh_key_passphrase: false,
             read_only: false,
+            environment: String::new(),
             has_password: false,
             has_mongo_uri_secret: false,
             has_ssh_password: false,

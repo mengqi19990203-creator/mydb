@@ -24,49 +24,213 @@ jobs:
   macos:
     name: macOS DMG (universal)
     runs-on: macos-latest
+    timeout-minutes: 120
+    # 以下签名相关变量全部可选：未配置时保持空串，构建步骤会先 unset，
+    # 走现有「未签名」流程，保证没有证书时也能出包。
+    env:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to commit SHAs (with the tag in a comment) so a
+      # moved tag cannot change what runs with a write-scoped token.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: macos-universal
       - run: npm ci
-      - run: npx tauri build --target universal-apple-darwin --bundles dmg
-      - name: Upload DMG to release
-        run: gh release upload "$RELEASE_TAG" src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg --clobber
+      - name: Import Developer ID certificate
+        if: env.APPLE_CERTIFICATE != ''
+        run: |
+          set -euo pipefail
+          KEYCHAIN=build.keychain
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -t 0 -u "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import certificate.p12 -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          rm certificate.p12
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
+            if [ -z "$IDENTITY" ]; then
+              echo "没有找到 Developer ID Application 证书" >&2
+              exit 1
+            fi
+            echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          fi
+      - name: Build app and DMG
+        run: |
+          set -euo pipefail
+          # 空字符串会被 Tauri 当成已配置，先清掉未配置的可选变量。
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+          fi
+          if [ -z "${APPLE_ID:-}" ]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
+          # 只有配置了更新签名密钥时才生成自动更新产物，否则构建会因缺少私钥失败。
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > tauri-build-config.json
+          else
+            printf '%s\n' '{}' > tauri-build-config.json
+          fi
+          npx tauri build --target universal-apple-darwin --bundles app,dmg --config tauri-build-config.json
+      - name: Write per-asset checksum
+        run: |
+          cd src-tauri/target/universal-apple-darwin/release/bundle/dmg
+          for file in *.dmg; do
+            shasum -a 256 "$file" > "$file.sha256"
+            cat "$file.sha256"
+          done
+      - name: Upload DMG and updater artifacts to release
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg \
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg.sha256 \
+            --clobber
+          # createUpdaterArtifacts 未启用时这里没有 .app.tar.gz，跳过即可。
+          shopt -s nullglob
+          updater=(src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz*)
+          if [ ${#updater[@]} -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" "${updater[@]}" --clobber
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   windows:
     name: Windows installer (NSIS)
     runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: windows-msvc
       - run: npm ci
-      - run: npx tauri build --bundles nsis
-      - name: Upload installer to release
+      - name: Import Authenticode certificate
+        if: env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        run: |
+          Set-Content -Path certificate.pfx.b64 -Value $env:WINDOWS_CERTIFICATE
+          certutil -decode certificate.pfx.b64 certificate.pfx | Out-Null
+          Remove-Item certificate.pfx.b64
+          $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+          $cert = Import-PfxCertificate -FilePath certificate.pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item certificate.pfx
+          "WINDOWS_CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "WINDOWS_CERT_IMPORTED=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+          }
+          $bundle = @{}
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            $bundle["createUpdaterArtifacts"] = $true
+          }
+          if ($env:WINDOWS_CERT_IMPORTED -eq "1") {
+            $bundle["windows"] = @{
+              certificateThumbprint = $env:WINDOWS_CERT_THUMBPRINT
+              digestAlgorithm       = "sha256"
+              timestampUrl          = "http://timestamp.digicert.com"
+            }
+          }
+          @{ bundle = $bundle } | ConvertTo-Json -Depth 5 -Compress | Set-Content tauri-build-config.json
+          npx tauri build --bundles nsis --config tauri-build-config.json
+      - name: Write per-asset checksum
         shell: pwsh
         run: |
           Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Set-Content "$($_.FullName).sha256" -NoNewline
+          }
+      - name: Upload installer and updater signature to release
+        shell: pwsh
+        run: |
+          Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe*" | ForEach-Object {
             gh release upload $env:RELEASE_TAG $_.FullName --clobber
           }
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  checksums:
+    name: Combined SHA-256 checksums and latest.json
+    runs-on: ubuntu-latest
+    needs: [macos, windows]
+    # Run even when one build job failed, so the assets that did upload still
+    # get a checksum file.
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --dir dist --clobber
+      - name: Generate update manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --json body --jq '.body // ""' > dist/RELEASE_NOTES.md
+          node scripts/make-latest-json.mjs dist "$RELEASE_TAG" "$GITHUB_REPOSITORY" dist/RELEASE_NOTES.md
+          rm -f dist/RELEASE_NOTES.md
+          if [ -f dist/latest.json ]; then
+            gh release upload "$RELEASE_TAG" dist/latest.json --clobber
+          fi
+      - name: Compute and upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -f dist/SHA256SUMS.txt
+          files=$(find dist -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.app.tar.gz' \) -printf '%f\n' | sort)
+          if [ -z "$files" ]; then
+            echo "没有可计算校验和的安装包" >&2
+            exit 1
+          fi
+          cd dist
+          sha256sum $files > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber

@@ -5,7 +5,23 @@
 /// This classifier strips comments/strings, rejects multiple statements, and
 /// only allows SELECT / SHOW / DESCRIBE / EXPLAIN / PRAGMA forms.
 pub fn ensure_read_only_sql(sql: &str, dialect: &str) -> Result<(), String> {
-    let stripped = strip_sql(sql, dialect, false)?;
+    classify(sql, dialect, true)?;
+    // Without a backslash in the statement, both escape rules parse every
+    // literal identically; the second pass only matters when one exists.
+    if dialect == "mysql" && sql.contains('\\') {
+        // MySQL can run with NO_BACKSLASH_ESCAPES, which makes `\` literal and
+        // moves where string literals end. The two readings disagree on
+        // statements like `SELECT 'a\'; DELETE FROM t; -- '`: the default mode
+        // hides the DELETE inside a string, while NO_BACKSLASH_ESCAPES executes
+        // it. Without knowing the session `sql_mode`, only accept the statement
+        // when both interpretations classify as read-only.
+        classify(sql, dialect, false)?;
+    }
+    Ok(())
+}
+
+fn classify(sql: &str, dialect: &str, mysql_backslash: bool) -> Result<(), String> {
+    let stripped = strip_sql(sql, dialect, false, mysql_backslash)?;
     let statements: Vec<&str> = stripped
         .split(';')
         .map(str::trim)
@@ -28,7 +44,7 @@ pub fn ensure_read_only_sql(sql: &str, dialect: &str) -> Result<(), String> {
     // files or trigger side effects through built-in functions. Scan with
     // quoted identifiers preserved so `"pg_read_file"` and `` `load_extension` ``
     // cannot hide a call from the keyword scan.
-    let call_scan = strip_sql(sql, dialect, true)?;
+    let call_scan = strip_sql(sql, dialect, true, mysql_backslash)?.to_ascii_lowercase();
     if let Some(name) = DANGEROUS_CALLS
         .iter()
         .find(|name| contains_call(&call_scan, name))
@@ -70,8 +86,13 @@ pub fn ensure_read_only_sql(sql: &str, dialect: &str) -> Result<(), String> {
         return Ok(());
     }
     if first == "explain" {
-        if tokens.iter().any(|token| token == "analyze") {
-            return Err("只读模式不允许 EXPLAIN ANALYZE".to_string());
+        // PostgreSQL accepts `ANALYSE` as a spelling of `ANALYZE`; either form
+        // executes the statement instead of only planning it.
+        if tokens
+            .iter()
+            .any(|token| token == "analyze" || token == "analyse")
+        {
+            return Err("只读模式不允许 EXPLAIN ANALYZE / ANALYSE".to_string());
         }
     } else if first == "with" {
         if !tokens.iter().any(|token| token == "select") {
@@ -187,10 +208,9 @@ fn is_word_byte(byte: u8) -> bool {
 
 /// Returns true when `name` appears as a function call (`name(`, including
 /// schema-qualified `schema.name(` and quoted `"name"(` forms). The scan runs
-/// on text whose comments and string literals have been removed, so ordinary
-/// text values do not trigger it.
-fn contains_call(text: &str, name: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+/// on lowercased text whose comments and string literals have been removed,
+/// so ordinary text values do not trigger it.
+fn contains_call(lower: &str, name: &str) -> bool {
     let bytes = lower.as_bytes();
     let mut start = 0;
     while let Some(offset) = lower[start..].find(name) {
@@ -228,7 +248,16 @@ fn tokens(text: &str) -> Vec<String> {
 /// With `keep_identifiers`, the contents of quoted identifiers are retained
 /// (lowercased) so quoted function calls can still be recognized. Single-quoted
 /// strings are always removed.
-fn strip_sql(sql: &str, dialect: &str, keep_identifiers: bool) -> Result<String, String> {
+///
+/// `mysql_backslash` selects the MySQL string-escape reading: `true` matches
+/// the default `sql_mode`, `false` matches `NO_BACKSLASH_ESCAPES`. The caller
+/// runs both because the session mode is not known here.
+fn strip_sql(
+    sql: &str,
+    dialect: &str,
+    keep_identifiers: bool,
+    mysql_backslash: bool,
+) -> Result<String, String> {
     let mysql = dialect == "mysql";
     let bytes = sql.as_bytes();
     let mut output = String::with_capacity(sql.len());
@@ -255,6 +284,15 @@ fn strip_sql(sql: &str, dialect: &str, keep_identifiers: bool) -> Result<String,
                 output.push(' ');
             }
             b'/' if index + 1 < bytes.len() && bytes[index + 1] == b'*' => {
+                // MySQL executes the body of `/*! ... */` and `/*!50000 ... */`
+                // comments as SQL. Stripping them would let a write or file
+                // access hide behind a leading SELECT, e.g.
+                // `SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */` would otherwise
+                // be classified as a read-only statement. Reject instead of
+                // trying to re-classify the embedded SQL.
+                if mysql && bytes.get(index + 2) == Some(&b'!') {
+                    return Err("只读模式不支持 MySQL 可执行注释（/*! ... */）".to_string());
+                }
                 index += 2;
                 while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
                 {
@@ -264,11 +302,16 @@ fn strip_sql(sql: &str, dialect: &str, keep_identifiers: bool) -> Result<String,
                 output.push(' ');
             }
             quote @ (b'\'' | b'"' | b'`') => {
-                let escapes = mysql && quote != b'`'
+                let escapes = (mysql && mysql_backslash && quote != b'`')
                     || (dialect == "postgres"
                         && quote == b'\''
                         && super::is_e_string(sql, index));
-                let identifier = quote == b'`' || (quote == b'"' && !mysql);
+                // `"..."` is an identifier on PostgreSQL/SQLite and under
+                // MySQL's ANSI_QUOTES; MySQL's default mode reads it as a
+                // string. Keeping its content for the call scan can only add
+                // rejections (`"load_file"(` is a real call under ANSI_QUOTES),
+                // never hide one, so it is retained for MySQL as well.
+                let identifier = quote != b'\'';
                 let content_start = index + 1;
                 let mut content_end = bytes.len();
                 index += 1;
@@ -295,12 +338,21 @@ fn strip_sql(sql: &str, dialect: &str, keep_identifiers: bool) -> Result<String,
                 }
             }
             b'[' => {
+                // SQLite also accepts `[name]` as a quoted identifier, and
+                // `[load_extension](...)` is a real function call. Keep the
+                // name visible to the call scan just like `"..."` / `` `...` ``.
+                let content_start = index + 1;
                 index += 1;
                 while index < bytes.len() && bytes[index] != b']' {
                     index += 1;
                 }
+                let content_end = index;
                 index = (index + 1).min(bytes.len());
                 output.push(' ');
+                if keep_identifiers && content_end > content_start {
+                    output.push_str(&sql[content_start..content_end].to_ascii_lowercase());
+                    output.push(' ');
+                }
             }
             b'$' => {
                 // Reject $$...$$ and $tag$...$tag$ rather than guess.
@@ -344,6 +396,7 @@ mod tests {
         assert!(ensure_read_only_sql("PRAGMA table_info(t)", "sqlite").is_ok());
         assert!(ensure_read_only_sql("SHOW CREATE TABLE t", "mysql").is_ok());
         assert!(ensure_read_only_sql("SELECT 'delete' AS note FROM t", "postgres").is_ok());
+        assert!(ensure_read_only_sql("SELECT [note] FROM t", "sqlite").is_ok());
     }
 
     #[test]
@@ -360,6 +413,8 @@ mod tests {
             "WITH x AS (SELECT 1) SELECT * INTO newtable FROM x",
             "SELECT nextval('s')",
             "EXPLAIN ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYSE DELETE FROM t",
+            "EXPLAIN ANALYSE SELECT 1",
             "PRAGMA journal_mode=WAL",
             "PRAGMA journal_mode(WAL)",
             "PRAGMA wal_checkpoint",
@@ -387,6 +442,7 @@ mod tests {
             ("SELECT `load_file`('/etc/passwd')", "mysql"),
             ("SELECT sys_exec('id')", "mysql"),
             ("SELECT load_extension('/tmp/evil')", "sqlite"),
+            ("SELECT [load_extension]('/tmp/evil')", "sqlite"),
             ("SELECT readfile('/etc/passwd')", "sqlite"),
         ] {
             assert!(
@@ -413,6 +469,23 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mysql_executable_comments() {
+        for sql in [
+            "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */",
+            "SELECT 1 /*!50000 UNION SELECT load_file('/etc/passwd') */",
+            "SELECT 1 /*! FOR UPDATE */",
+        ] {
+            assert!(
+                ensure_read_only_sql(sql, "mysql").is_err(),
+                "should reject: {sql}"
+            );
+        }
+        // Ordinary block comments and optimizer hints are not executable.
+        assert!(ensure_read_only_sql("SELECT 1 /* note */", "mysql").is_ok());
+        assert!(ensure_read_only_sql("SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */", "mysql").is_ok());
+    }
+
+    #[test]
     fn applies_dialect_comment_and_escape_rules() {
         assert!(ensure_read_only_sql("SELECT 1 # note", "mysql").is_ok());
         // openGauss and PostgreSQL use `#` as a bitwise operator, not a comment.
@@ -428,5 +501,31 @@ mod tests {
         // MySQL only treats `--` as a comment when whitespace follows it.
         assert!(ensure_read_only_sql("SELECT 1--2; DELETE FROM t", "mysql").is_err());
         assert!(ensure_read_only_sql("SELECT 1 -- note", "mysql").is_ok());
+    }
+
+    #[test]
+    fn rejects_mysql_sql_mode_escape_ambiguities() {
+        // With NO_BACKSLASH_ESCAPES the `\'` ends the string and the DELETE is
+        // a second statement; the default-mode parse hides it in a string.
+        assert!(
+            ensure_read_only_sql("SELECT 'a\\'; DELETE FROM t; -- '", "mysql").is_err()
+        );
+        // In the default mode the backslash escapes the quote and load_file()
+        // becomes a real call; a NO_BACKSLASH_ESCAPES parse hides it inside
+        // the second string. Both readings must be read-only.
+        assert!(ensure_read_only_sql(
+            "SELECT 'a\\'b', load_file('/etc/passwd')",
+            "mysql"
+        )
+        .is_err());
+        // ANSI_QUOTES turns double quotes into identifier quotes, so this is a
+        // real load_file() call rather than a string literal.
+        assert!(
+            ensure_read_only_sql("SELECT \"load_file\"('/etc/passwd')", "mysql").is_err()
+        );
+        // Doubled quotes mean the same thing in both sql_mode readings.
+        assert!(ensure_read_only_sql("SELECT 'a''; DELETE FROM t'", "mysql").is_ok());
+        // A backslash-escaped quote with nothing dangerous after it stays OK.
+        assert!(ensure_read_only_sql("SELECT 'it\\'s fine' AS note", "mysql").is_ok());
     }
 }

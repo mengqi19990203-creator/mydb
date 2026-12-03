@@ -18,13 +18,30 @@ pub struct SqliteDriver {
 
 impl SqliteDriver {
     pub async fn connect(file: &str) -> Result<Self, String> {
+        Self::connect_with_read_only(file, false).await
+    }
+
+    pub async fn connect_with_read_only(file: &str, read_only: bool) -> Result<Self, String> {
         let options = SqliteConnectOptions::new()
             .filename(file)
             .create_if_missing(true)
             .foreign_keys(true);
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
+        let mut pool_options = SqlitePoolOptions::new().max_connections(5);
+        if read_only {
+            // The command layer already rejects writes; this also asks SQLite
+            // itself to reject them on every pooled connection. Best-effort so
+            // one unsupported build cannot make the connection unusable.
+            pool_options = pool_options.after_connect(|connection, _| {
+                Box::pin(async move {
+                    let _ = sqlx::query("PRAGMA query_only = ON")
+                        .execute(&mut *connection)
+                        .await;
+                    Ok::<(), sqlx::Error>(())
+                })
+            });
+        }
+        let pool = pool_options
             .connect_with(options)
             .await
             .map_err(|error| format!("连接 SQLite 失败: {error}"))?;
@@ -1848,6 +1865,28 @@ mod tests {
             .expect("view");
         assert_eq!(view.kind, "view");
         assert_eq!(view.columns.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_only_connections_reject_writes_at_the_session_level() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("readonly.db");
+        let path = file.to_str().expect("utf-8 path");
+        let writable = SqliteDriver::connect(path).await.expect("connect");
+        writable
+            .execute("CREATE TABLE t (id INTEGER)", 10)
+            .await
+            .expect("create table");
+
+        let read_only = SqliteDriver::connect_with_read_only(path, true)
+            .await
+            .expect("connect read-only");
+        read_only
+            .execute("SELECT * FROM t", 10)
+            .await
+            .expect("select");
+        let write = read_only.execute("INSERT INTO t VALUES (1)", 10).await;
+        assert!(write.is_err(), "read-only session must reject writes");
     }
 
     #[tokio::test]

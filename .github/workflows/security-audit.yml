@@ -1,0 +1,39 @@
+name: security-audit
+
+on:
+  schedule:
+    # Weekly on Monday, off-peak UTC.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit
+  cancel-in-progress: false
+
+jobs:
+  dependencies:
+    name: Dependency audits
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Actions are pinned to commit SHAs so a moved tag cannot change what runs.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: security-audit
+
+      - name: npm audit (lockfile only)
+        run: npm audit --audit-level=high
+
+      - name: cargo audit
+        run: |
+          # Pin the auditor itself; bump deliberately after reviewing a release.
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file src-tauri/Cargo.lock

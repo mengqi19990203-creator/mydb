@@ -21,6 +21,8 @@ const props = defineProps<{
   connectionId: string;
   driver: Driver;
   scopeLabel: string;
+  connectionName: string;
+  production: boolean;
   readOnly: boolean;
   initialPath?: string | null;
 }>();
@@ -160,7 +162,7 @@ async function execute(bypassDanger = false) {
   }
   if (
     !bypassDanger &&
-    loadDangerConfirm() &&
+    (loadDangerConfirm() || props.production) &&
     dangerousStatements.value.length > 0
   ) {
     dangerousOpen.value = true;
@@ -448,7 +450,8 @@ onBeforeUnmount(() => {
         :sql="dangerousStatements.map((item) => item.preview).join('\n')"
         :message="`脚本包含 ${dangerousStatements.length} 条危险语句（缺少 WHERE、DROP、TRUNCATE 或 DROP COLUMN），请确认后再执行。`"
         :high-risk="true"
-        :connection-name="scopeLabel"
+        :production="production"
+        :connection-name="connectionName"
         :scope="fileName || 'SQL 文件'"
         @confirm="execute(true)"
         @cancel="dangerousOpen = false"

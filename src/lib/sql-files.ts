@@ -1,3 +1,5 @@
+import { secureGetItem, secureSetItem } from "./secure-storage";
+
 export interface SqlFileRoot {
   path: string;
   name: string;
@@ -34,7 +36,7 @@ function fileName(path: string): string {
 
 function readArray<T>(key: string): T[] {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = secureGetItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? (parsed as T[]) : [];
@@ -45,7 +47,7 @@ function readArray<T>(key: string): T[] {
 
 function writeArray(key: string, value: unknown): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    secureSetItem(key, JSON.stringify(value));
   } catch {
     // Local storage may be unavailable; the panel still works in memory.
   }

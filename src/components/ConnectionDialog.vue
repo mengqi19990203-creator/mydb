@@ -12,7 +12,13 @@ import {
   defaultPortFor,
   flavorOption,
 } from "../lib/flavors";
-import type { ConnectionConfig, Driver, SshAuth, SslMode } from "../lib/types";
+import type {
+  ConnectionConfig,
+  ConnectionEnvironment,
+  Driver,
+  SshAuth,
+  SslMode,
+} from "../lib/types";
 
 const props = defineProps<{
   open: boolean;
@@ -70,6 +76,7 @@ const form = reactive<{
   sshPassword: string;
   saveSshPassword: boolean;
   readOnly: boolean;
+  environment: ConnectionEnvironment;
 }>({
   id: "",
   name: "",
@@ -102,6 +109,7 @@ const form = reactive<{
   sshPassword: "",
   saveSshPassword: true,
   readOnly: false,
+  environment: "",
 });
 
 // Protocol-compatible vendors (OceanBase, TiDB, KingbaseES, …) are offered as
@@ -412,6 +420,7 @@ watch(
       form.sshPassword = "";
       form.saveSshPassword = editing.saveSshPassword;
       form.readOnly = editing.readOnly;
+      form.environment = editing.environment ?? "";
       mongoUriSecretSaved.value = Boolean(
         editing.hasMongoUriSecret ||
           (editing.savePassword && editing.mongoUri?.includes("******")),
@@ -454,6 +463,7 @@ watch(
       form.sshPassword = "";
       form.saveSshPassword = true;
       form.readOnly = false;
+      form.environment = "";
       mongoUriSecretSaved.value = false;
       mongoUriDirty.value = false;
     }
@@ -651,6 +661,7 @@ function toConfig(): ConnectionConfig {
         ? form.saveSshKeyPassphrase
         : false,
     readOnly: form.readOnly,
+    environment: form.environment,
     hasPassword: props.editing?.hasPassword ?? false,
     hasMongoUriSecret: mongoUriSecretSaved.value,
     hasSshPassword: props.editing?.hasSshPassword ?? false,
@@ -1254,6 +1265,22 @@ function submit() {
             <input v-model="form.readOnly" type="checkbox" />
             只读连接（阻止写入）
           </label>
+
+          <label>
+            连接环境
+            <select v-model="form.environment">
+              <option value="">未标记</option>
+              <option value="production">生产</option>
+              <option value="staging">预发 / 测试</option>
+              <option value="development">开发</option>
+            </select>
+          </label>
+          <p
+            v-if="form.environment === 'production'"
+            class="hint span-2 environment-production-hint"
+          >
+            生产连接会显示红色警示条；危险 SQL 必须输入连接名二次确认。
+          </p>
 
           <label>
             分组

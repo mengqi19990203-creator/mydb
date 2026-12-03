@@ -1,6 +1,6 @@
 # mydb
 
-轻量、跨平台的数据库客户端。当前是 **v0.13.0**：支持 SQLite / MySQL / PostgreSQL / MongoDB / Redis、SSH 隧道与 Redis TLS、MySQL 库级与 PostgreSQL 模式级对象树、统一的查询 / 表 / ER 多标签、结果固定与对比、结果剖析、表数据与结构视图、结构同步与行级数据同步、手动事务、新建表设计器、数据导入和执行历史。
+轻量、跨平台的数据库客户端。当前是 **v0.15.0**：支持 SQLite / MySQL / PostgreSQL / MongoDB / Redis、SSH 隧道与 Redis TLS、MySQL 库级与 PostgreSQL 模式级对象树、统一的查询 / 表 / ER 多标签、结果固定与对比、结果剖析、表数据与结构视图、结构同步与行级数据同步、手动事务、新建表设计器、数据导入和执行历史。
 
 技术栈参考 [DBX](https://github.com/t8y2/dbx)：**Tauri 2 + Rust + Vue 3 + TypeScript**，SQL 编辑器使用 CodeMirror 6，数据库访问使用 SQLx。
 
@@ -15,7 +15,35 @@
 - **macOS**：universal `.dmg`（Apple Silicon + Intel）
 - **Windows**：NSIS 安装包 `*-setup.exe`
 
-安装包未签名：macOS 首次打开需右键「打开」，或执行 `xattr -dr com.apple.quarantine /Applications/mydb.app`；Windows 会提示 SmartScreen，选择「更多信息 → 仍要运行」。也可以在本地从源码构建。
+安装包未签名：macOS 首次打开需右键「打开」，或执行 `xattr -dr com.apple.quarantine /Applications/mydb.app`；Windows 会提示 SmartScreen，选择「更多信息 → 仍要运行」。也可以在本地从源码构建。若发布方配置了 Apple Developer ID / Windows 代码签名证书，发布工作流会自动签名并公证，届时可直接打开。
+
+每个 Release 同时提供 `SHA256SUMS.txt` 和每个安装包的 `.sha256` 文件，下载后可校验：
+
+```sh
+# macOS
+shasum -a 256 -c SHA256SUMS.txt
+# Linux / Windows Git Bash
+sha256sum -c SHA256SUMS.txt
+```
+
+```powershell
+# Windows PowerShell（与 SHA256SUMS.txt 中对应行的哈希对照）
+Get-FileHash .\mydb_0.15.0_x64-setup.exe -Algorithm SHA256
+```
+
+只从本仓库的 Releases 页面下载安装包。安全模型、凭据处理、只读模式边界和已知限制见 [SECURITY.md](SECURITY.md)。
+
+### 应用内更新检查
+
+应用不会在后台联网检查更新。点击「帮助 → 检查更新…」时才会访问 GitHub Releases 的 `latest.json`；发现新版本后可下载并覆盖安装，更新包使用 minisign 公钥（内置于应用）校验签名，并校验下载完整性，安装完成后需手动重新打开 mydb。
+
+### 发布签名（维护者）
+
+发布工作流（`.github/workflows/release-installers.yml`）按 GitHub Secrets 自动启用签名；缺少对应 Secrets 时保持现有未签名出包流程：
+
+- **macOS 签名 / 公证**：`APPLE_CERTIFICATE`（Developer ID Application `.p12` 的 base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_PASSWORD`（App 专用密码）、`APPLE_TEAM_ID`；`APPLE_SIGNING_IDENTITY` 可选，缺省时从导入的证书自动识别。
+- **Windows 签名**：`WINDOWS_CERTIFICATE`（`.pfx` 的 base64）、`WINDOWS_CERTIFICATE_PASSWORD`；时间戳服务器默认使用 `http://timestamp.digicert.com`。
+- **自动更新**：`TAURI_SIGNING_PRIVATE_KEY`（minisign 私钥内容）与可选的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。配置后构建会生成 `.app.tar.gz` / `.sig`、NSIS `.exe.sig` 和 `latest.json`；私钥丢失后，已安装的客户端将无法验证后续更新，请离线备份。
 
 ## 界面截图
 
@@ -288,6 +316,18 @@ mydb/
 - SQL 导出使用结果页的类型映射：PostgreSQL 的数组会写成 JSON 文本、BYTEA 会写成 `<BLOB n bytes>` 占位符；需要迁移二进制数据时请使用数据库原生工具。
 - SSH 私钥支持口令（可保存到系统钥匙串），不使用 ssh-agent；仍建议使用受保护的私钥或密码认证。
 - SSH 主机密钥首次连接采用 TOFU（自动写入 `~/.ssh/known_hosts`），之后检测到变化会拒绝连接。
+
+## 安全
+
+- **本地优先**：没有服务端、账号体系或遥测；数据库、SSH、AI 请求都由用户显式触发，更新检查只在点击「帮助 → 检查更新…」时发起。
+- **凭据**：数据库密码、MongoDB URI、SSH 密码 / 口令和 AI Key 存入系统钥匙串，不写入配置、导出文件或 localStorage；连接导出不含密码；「复制含密码 URL」需二次确认，复制后 60 秒自动清空剪贴板（若期间未复制其他内容）。
+- **WebView**：生产构建使用严格 CSP，不加载远程内容；唯一的 `v-html` 快照预览在本地生成并转义；Tauri capabilities 只开放对话框、剪贴板和受限 URL 打开。
+- **只读模式**：命令层拦截写入，SQL 分类器拒绝多语句、文件函数、`INTO OUTFILE` 和 MySQL 可执行注释；但它是纵深防御，需要硬保证时请使用数据库只读账号。
+- **AI 边界**：只发送用户勾选的 SQL、表结构与可选脱敏样本行；返回的 SQL 不会自动执行；提示中把表结构 / 注释 / 错误文本标记为数据而非指令；公网 `http://` Base URL 会被后端拒绝，避免 API Key 明文传输。
+- **发布校验**：每个安装包提供 SHA-256；应用内更新包还会用 minisign 公钥校验签名。未配置系统签名证书的发布仍是未签名安装包，请核对校验和并只从官方 Releases 下载。
+- **供应链**：`Cargo.lock` / `package-lock.json` 随仓库提交，发布与安全审计工作流的 Actions 固定 commit SHA；每周运行 `npm audit` 与 `cargo audit`，Dependabot 检查依赖更新，仓库启用 GitHub secret scanning 与 push protection。
+
+完整威胁模型、数据边界与已知限制见 [SECURITY.md](SECURITY.md)。
 
 ## 参考与许可
 

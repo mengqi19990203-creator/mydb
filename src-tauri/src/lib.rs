@@ -1,3 +1,8 @@
+// The backend contains no hand-written unsafe code; keep it that way. `forbid`
+// cannot be overridden by an inner `allow`, so any future need must be a
+// deliberate, reviewable crate-level decision.
+#![forbid(unsafe_code)]
+
 mod backup_store;
 mod commands;
 mod conditional_update;
@@ -7,9 +12,11 @@ mod db;
 mod flavor;
 mod history;
 mod keychain;
+mod local_crypto;
 mod models;
 mod navicat_nb3;
 mod query_editability;
+mod redact;
 mod redis_client;
 mod restore_store;
 mod settings;
@@ -139,6 +146,7 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
     let close_connection =
         MenuItemBuilder::with_id("menu-close-connection", "关闭当前连接").build(handle)?;
     let github = MenuItemBuilder::with_id("menu-github", "GitHub 项目主页").build(handle)?;
+    let check_updates = MenuItemBuilder::with_id("menu-check-updates", "检查更新…").build(handle)?;
     let shortcut_help =
         MenuItemBuilder::with_id("menu-shortcut-help", "键盘快捷键").build(handle)?;
     let edit_search =
@@ -253,6 +261,7 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
 
     let help_menu = SubmenuBuilder::new(handle, "帮助")
         .item(&PredefinedMenuItem::about(handle, Some("关于 mydb"), None)?)
+        .item(&check_updates)
         .item(&shortcut_help)
         .separator()
         .item(&github)
@@ -389,6 +398,7 @@ pub fn run() {
             "menu-edit-connection" => "menu:edit-connection",
             "menu-close-connection" => "menu:close-connection",
             "menu-github" => "menu:github",
+            "menu-check-updates" => "menu:check-updates",
             "menu-shortcut-help" => "menu:shortcut-help",
             "menu-editor-search" => "menu:editor-search",
             "menu-editor-find-next" => "menu:editor-find-next",
@@ -425,6 +435,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             commands::start_scheduler(app.handle().clone());
             Ok(())
@@ -442,6 +453,7 @@ pub fn run() {
             commands::duplicate_connection,
             commands::connection_info,
             commands::set_connection_read_only,
+            commands::local_storage_key,
             commands::list_connection_groups,
             commands::save_connection_group,
             commands::rename_connection_group,

@@ -1,3 +1,4 @@
+import { secureGetItem, secureSetItem } from "./secure-storage";
 import type { DatabaseDocsSnapshot, DocsTable } from "./types";
 
 export interface DocsGroup {
@@ -39,7 +40,7 @@ export function docsScopeKey(
 
 function readFile(): DocsFile {
   try {
-    const raw = window.localStorage.getItem(DOCS_STORAGE_KEY);
+    const raw = secureGetItem(DOCS_STORAGE_KEY);
     if (!raw) return { version: 1, scopes: {} };
     const parsed = JSON.parse(raw) as DocsFile;
     if (!parsed || parsed.version !== 1 || typeof parsed.scopes !== "object") {
@@ -65,7 +66,7 @@ export function loadScope(scopeKey: string): DocsScope {
 export function saveScope(scopeKey: string, scope: DocsScope): void {
   const file = readFile();
   file.scopes[scopeKey] = scope;
-  window.localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(file));
+  secureSetItem(DOCS_STORAGE_KEY, JSON.stringify(file));
 }
 
 export function noteFor(scope: DocsScope, table: string): DocsNote {

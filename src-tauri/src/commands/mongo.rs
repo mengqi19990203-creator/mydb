@@ -446,12 +446,9 @@ pub async fn mongo_find_documents(
     })
 }
 
-pub(crate) fn parse_pipeline(text: &str) -> Result<Vec<Document>, String> {
-    let value: Value = serde_json::from_str(text.trim())
-        .map_err(|error| format!("聚合管道必须是合法的 JSON 数组：{error}"))?;
-    let stages = value
-        .as_array()
-        .ok_or_else(|| "聚合管道必须是 JSON 数组".to_string())?;
+/// Validates an already-parsed pipeline. Shared by document aggregation and
+/// the console so `$out` / `$merge` cannot hide a write from read-only mode.
+pub(crate) fn pipeline_from_stages(stages: &[Value]) -> Result<Vec<Document>, String> {
     for stage in stages {
         let Some(object) = stage.as_object() else {
             return Err("聚合管道的每个阶段都必须是对象".to_string());
@@ -460,8 +457,17 @@ pub(crate) fn parse_pipeline(text: &str) -> Result<Vec<Document>, String> {
             return Err("暂不支持 $out / $merge 聚合阶段".to_string());
         }
     }
-    serde_json::from_value::<Vec<Document>>(value)
+    serde_json::from_value::<Vec<Document>>(Value::Array(stages.to_vec()))
         .map_err(|error| format!("聚合管道格式无效：{error}"))
+}
+
+pub(crate) fn parse_pipeline(text: &str) -> Result<Vec<Document>, String> {
+    let value: Value = serde_json::from_str(text.trim())
+        .map_err(|error| format!("聚合管道必须是合法的 JSON 数组：{error}"))?;
+    let stages = value
+        .as_array()
+        .ok_or_else(|| "聚合管道必须是 JSON 数组".to_string())?;
+    pipeline_from_stages(stages)
 }
 
 #[tauri::command]
@@ -1426,9 +1432,12 @@ pub async fn mongo_download_gridfs_file(
     if bytes.len() > 500 * 1024 * 1024 {
         return Err("GridFS 下载第一版限制 500 MB".to_string());
     }
-    tokio::fs::write(&destination, bytes)
+    // Write through a temporary file and rename it over the destination, so a
+    // failed download leaves no partial file and the chosen path is never
+    // opened directly (a pre-planted symlink cannot redirect the write).
+    tokio::task::spawn_blocking(move || super::write_bytes_atomic(&destination, &bytes))
         .await
-        .map_err(|error| format!("写入下载文件失败：{error}"))?;
+        .map_err(|error| format!("写入下载文件失败：{error}"))??;
     Ok(())
 }
 

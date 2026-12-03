@@ -1,3 +1,4 @@
+import { guardFormulaText, loadCsvFormulaGuard } from "./csv-safety";
 import { formatGridCell } from "./grid-search";
 import type { QueryResult } from "./types";
 
@@ -383,25 +384,28 @@ export function compareRowsTsv(
   const targetIndexByKey = new Map(
     outcome.structure.target.map((column) => [column.key, column.index]),
   );
+  const formulaGuard = loadCsvFormulaGuard();
+  const guard = (value: unknown) =>
+    guardFormulaText(displayed(value), value, formulaGuard);
   const header = [
     "状态",
     "键",
     ...common.map((column) => `基准:${column.name}`),
     ...common.map((column) => `目标:${column.name}`),
-  ];
+  ].map((name) => guardFormulaText(name, name, formulaGuard));
   const lines = [header.join("\t")];
   for (const row of outcome.rows) {
     const left =
       row.baselineIndex === null
         ? common.map(() => "")
         : common.map((column) =>
-            displayed(baseline.rows[row.baselineIndex!][column.index]),
+            guard(baseline.rows[row.baselineIndex!][column.index]),
           );
     const right =
       row.targetIndex === null
         ? common.map(() => "")
         : common.map((column) =>
-            displayed(
+            guard(
               target.rows[row.targetIndex!][
                 targetIndexByKey.get(column.key) ?? column.index
               ],
@@ -410,7 +414,7 @@ export function compareRowsTsv(
     lines.push(
       [
         STATUS_LABELS[row.status],
-        row.key ?? "",
+        row.key === null ? "" : guardFormulaText(row.key, row.key, formulaGuard),
         ...left,
         ...right,
       ].join("\t"),

@@ -441,7 +441,7 @@ pub async fn export_object(
 
     if format == "ddl" {
         let ddl = driver.object_ddl(&kind, &name).await?;
-        std::fs::write(&path, ddl).map_err(|error| format!("写入文件失败: {error}"))?;
+        write_text_file_atomic(std::path::Path::new(&path), &ddl)?;
         return Ok(0);
     }
 
@@ -472,9 +472,6 @@ pub async fn export_object(
     if let Some(id) = &operation_id {
         state.export_cancels.lock().await.remove(id);
     }
-    if result.is_err() {
-        let _ = std::fs::remove_file(&path);
-    }
     result
 }
 
@@ -484,6 +481,78 @@ pub async fn cancel_export(state: State<'_, AppState>, operation_id: String) -> 
         flag.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// Writes an export to a random temporary file next to the destination and
+/// only renames it over the target after the export finishes. A cancelled or
+/// failed export leaves the previous file untouched, and the destination path
+/// itself is never opened, so a pre-planted symlink cannot redirect the write.
+struct PendingExportFile {
+    temp: std::path::PathBuf,
+    target: std::path::PathBuf,
+    committed: bool,
+}
+
+impl PendingExportFile {
+    fn new(path: &str) -> Result<Self, String> {
+        let target = std::path::PathBuf::from(path);
+        let file_name = target
+            .file_name()
+            .ok_or_else(|| "导出路径缺少文件名".to_string())?
+            .to_os_string();
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let temp = parent.join(format!(
+            ".{}.tmp-{}-{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        Ok(Self {
+            temp,
+            target,
+            committed: false,
+        })
+    }
+
+    fn create(&self) -> Result<std::fs::File, String> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.temp)
+            .map_err(|error| format!("创建文件失败: {error}"))
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        if let Err(error) = std::fs::rename(&self.temp, &self.target) {
+            #[cfg(windows)]
+            {
+                if self.target.exists() {
+                    let _ = std::fs::remove_file(&self.target);
+                    if std::fs::rename(&self.temp, &self.target).is_ok() {
+                        self.committed = true;
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&self.temp);
+            self.committed = true;
+            return Err(format!("写入文件失败: {error}"));
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingExportFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,8 +581,8 @@ async fn export_stream(
 
     match format {
         "csv" => {
-            let file =
-                std::fs::File::create(path).map_err(|error| format!("创建文件失败: {error}"))?;
+            let pending = PendingExportFile::new(path)?;
+            let file = pending.create()?;
             let out = std::io::BufWriter::new(file);
             let mut writer = csv::WriterBuilder::new().from_writer(out);
             if with_header {
@@ -540,11 +609,13 @@ async fn export_stream(
             writer
                 .flush()
                 .map_err(|error| format!("写入 CSV 失败: {error}"))?;
+            drop(writer);
+            pending.commit()?;
             Ok(count)
         }
         "json" => {
-            let file =
-                std::fs::File::create(path).map_err(|error| format!("创建文件失败: {error}"))?;
+            let pending = PendingExportFile::new(path)?;
+            let file = pending.create()?;
             let mut out = std::io::BufWriter::new(file);
             out.write_all(b"{\n  \"table\": ")
                 .map_err(|error| format!("写入 JSON 失败: {error}"))?;
@@ -579,11 +650,13 @@ async fn export_stream(
                 .map_err(|error| format!("写入 JSON 失败: {error}"))?;
             out.flush()
                 .map_err(|error| format!("写入 JSON 失败: {error}"))?;
+            drop(out);
+            pending.commit()?;
             Ok(count)
         }
         "sql" => {
-            let file =
-                std::fs::File::create(path).map_err(|error| format!("创建文件失败: {error}"))?;
+            let pending = PendingExportFile::new(path)?;
+            let file = pending.create()?;
             let mut out = std::io::BufWriter::new(file);
             let table_ident = export_identifier(name, mysql);
             let column_list = columns
@@ -625,6 +698,8 @@ async fn export_stream(
                 .await?;
             out.flush()
                 .map_err(|error| format!("写入 SQL 失败: {error}"))?;
+            drop(out);
+            pending.commit()?;
             Ok(count)
         }
         "xlsx" => {
@@ -942,41 +1017,8 @@ fn write_binary_file_atomic(
     path: &std::path::Path,
     contents: &[u8],
 ) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| "文件路径无效".to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        stamp
-    ));
-    std::fs::write(&temp, contents).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        format!("写入二进制文件失败: {error}")
-    })?;
-    if let Err(error) = std::fs::rename(&temp, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                if std::fs::rename(&temp, path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("写入二进制文件失败: {error}"));
-    }
-    Ok(())
+    let path = path.to_str().ok_or_else(|| "文件路径无效".to_string())?;
+    super::xlsx::write_bytes_atomic(path, contents).map(|_| ())
 }
 
 #[tauri::command]
@@ -1009,45 +1051,10 @@ pub fn read_text_file(path: String) -> Result<String, String> {
         .unwrap_or(text))
 }
 
-/// Writes through a temporary file in the same directory and renames it, so a
-/// failed export never leaves a half-written destination file behind.
+/// Writes text through the shared atomic binary writer, so a failed export
+/// never leaves a half-written destination file behind.
 fn write_text_file_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let file_name = path.file_name().ok_or_else(|| "文件路径无效".to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        stamp
-    ));
-
-    std::fs::write(&temp, contents).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        format!("写入文件失败: {error}")
-    })?;
-
-    if let Err(error) = std::fs::rename(&temp, path) {
-        #[cfg(windows)]
-        {
-            // Windows refuses to rename over an existing file.
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                if std::fs::rename(&temp, path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("写入文件失败: {error}"));
-    }
-    Ok(())
+    write_binary_file_atomic(path, contents.as_bytes())
 }
 
 #[tauri::command]

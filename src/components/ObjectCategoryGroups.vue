@@ -33,6 +33,8 @@ const props = defineProps<{
   database?: string;
   schema?: string | null;
   readOnly?: boolean;
+  connectionName?: string;
+  production?: boolean;
   locateTarget?: string | null;
   locateNonce?: number;
   collapseNonce?: number;
@@ -1707,6 +1709,7 @@ watch(
     :message="`确定删除${deleteTarget ? kindLabel(deleteTarget.kind) : ''}「${deleteTarget?.name ?? ''}」？`"
     detail="此操作不可撤销，请确认对象已不再使用。"
     :confirm-text="`删除${deleteTarget ? kindLabel(deleteTarget.kind) : ''}`"
+    :required-text="production ? connectionName : undefined"
     @confirm="confirmDelete"
     @cancel="deleteOpen = false"
   />
@@ -1717,6 +1720,7 @@ watch(
     :message="maintenanceMessage"
     :detail="maintenanceDetail"
     :confirm-text="maintenanceTitle"
+    :required-text="production ? connectionName : undefined"
     @confirm="confirmMaintenance"
     @cancel="maintenanceOpen = false"
   />
@@ -1730,6 +1734,7 @@ watch(
       ' · 此操作不可撤销'
     "
     :confirm-text="batchConfirm ? `确认${batchLabel(batchConfirm.kind)}` : '确认'"
+    :required-text="production ? connectionName : undefined"
     danger
     @confirm="confirmBatch"
     @cancel="batchConfirm = null"

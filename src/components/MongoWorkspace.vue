@@ -30,6 +30,7 @@ const props = defineProps<{
   connectionName?: string;
   database?: string;
   readOnly?: boolean;
+  production?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -1624,6 +1625,8 @@ onBeforeUnmount(() => {
             :collections="collections"
             :fields="fields"
             :read-only="readOnly"
+            :connection-name="connectionName"
+            :production="production"
             @database-change="handleConsoleDatabaseChange"
             @ready="flushPendingMongoAi"
             @refresh-collections="refreshAfterConsoleWrite"

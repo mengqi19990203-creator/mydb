@@ -82,7 +82,11 @@ fn temp_path_for(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("mydb-export.sql");
-    let temp_name = format!(".{file_name}.mydb-tmp-{}", std::process::id());
+    let temp_name = format!(
+        ".{file_name}.mydb-tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
     path.with_file_name(temp_name)
 }
 
@@ -480,7 +484,10 @@ pub async fn export_table_rows(
             Ok(total)
         } else {
             let temp = temp_path_for(Path::new(&path));
-            let file = File::create(&temp)
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
                 .map_err(|error| format!("创建导出文件失败: {error}"))?;
             let mut out = BufWriter::new(file);
             let mut bytes = 0u64;

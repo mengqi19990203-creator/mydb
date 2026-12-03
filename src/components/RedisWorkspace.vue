@@ -17,6 +17,7 @@ const props = defineProps<{
   connectionName?: string;
   database?: string;
   readOnly?: boolean;
+  production?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -607,6 +608,12 @@ function riskyWarningFor(line: string): string {
 
   if (head === "FLUSHALL") {
     return "FLUSHALL 会清空当前 Redis 实例的全部数据库。";
+  }
+  if (props.production && head === "KEYS") {
+    return "KEYS 会遍历全部键，在生产实例上可能造成明显延迟抖动。";
+  }
+  if (props.production && head === "MONITOR") {
+    return "MONITOR 会持续输出所有命令，可能影响生产实例性能。";
   }
   if (head === "FLUSHDB") {
     return "FLUSHDB 会清空当前数据库的全部键。";
@@ -1219,6 +1226,7 @@ onBeforeUnmount(() => {
       title="执行高风险命令"
       :message="riskyWarning"
       :detail="`${connectionName ?? ''} · ${databaseLabel}\n${riskyCommand}`"
+      :required-text="production ? connectionName : undefined"
       confirm-text="执行命令"
       @confirm="confirmRiskyCommand"
       @cancel="

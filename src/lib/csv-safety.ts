@@ -41,3 +41,10 @@ export function guardFormulaText(
   if (!FORMULA_START.test(text) || PLAIN_NUMBER.test(text)) return text;
   return `'${text}`;
 }
+
+/// One-off clipboard value: reads the saved setting so a single copied cell is
+/// guarded even when the caller has no settings state. Bulk copies should load
+/// `loadCsvFormulaGuard()` once and call `guardFormulaText` directly.
+export function guardedClipboardText(text: string, value: unknown): string {
+  return guardFormulaText(text, value, loadCsvFormulaGuard());
+}

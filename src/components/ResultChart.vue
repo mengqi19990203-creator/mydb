@@ -4,6 +4,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
+import { guardFormulaText, loadCsvFormulaGuard } from "../lib/csv-safety";
 import {
   CHART_COLORS,
   buildChartSeries,
@@ -288,10 +289,11 @@ async function exportSvg() {
 }
 
 async function copyChartData() {
+  const formulaGuard = loadCsvFormulaGuard();
   const header = ["分类", "值", "行数", "占比"];
   const lines = points.value.map((point) =>
     [
-      point.label,
+      guardFormulaText(point.label, point.label, formulaGuard),
       formatChartValue(point.value),
       String(point.count),
       `${point.percent.toFixed(1)}%`,

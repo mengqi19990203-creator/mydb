@@ -1,4 +1,5 @@
 import type { Driver } from "./types";
+import { guardFormulaText } from "./csv-safety";
 import { qualifiedSqlName } from "./generate-sql";
 import {
   qualifiedIdentifier,
@@ -328,13 +329,6 @@ function headerName(
   return name;
 }
 
-function escapeFormula(text: string, value: unknown): string {
-  if (typeof value !== "string") return text;
-  if (!/^[=+\-@]/.test(text)) return text;
-  if (/^[+-]?\d+(?:\.\d+)?$/.test(text)) return text;
-  return `'${text}`;
-}
-
 function quoteDsvCell(
   value: unknown,
   options: CopyDsvOptions,
@@ -350,7 +344,7 @@ function quoteDsvCell(
       : nullText;
   }
   let text = cellText(value);
-  text = escapeFormula(text, value);
+  text = guardFormulaText(text, value, options.escapeFormulas);
   const needsQuote =
     options.quotePolicy === "always" ||
     (options.quotePolicy === "minimal" &&
@@ -652,14 +646,18 @@ function escapeHtml(value: unknown): string {
 }
 
 function htmlTable(input: CopyInput): string {
+  const guard = (value: unknown) =>
+    escapeHtml(
+      guardFormulaText(cellText(value), value, input.options.dsv.escapeFormulas),
+    );
   const head = input.columns
-    .map((column) => `<th>${escapeHtml(column.name)}</th>`)
+    .map((column) => `<th>${guard(column.name)}</th>`)
     .join("");
   const body = input.rows
     .map(
       (row) =>
         `<tr>${input.columns
-          .map((_, index) => `<td>${escapeHtml(row[index])}</td>`)
+          .map((_, index) => `<td>${guard(row[index])}</td>`)
           .join("")}</tr>`,
     )
     .join("\n");
@@ -780,7 +778,17 @@ function buildByExtractor(input: CopyInput): CopyResult {
   switch (extractor) {
     case "raw":
       text = input.rows
-        .map((row) => row.map(cellText).join("\t"))
+        .map((row) =>
+          row
+            .map((value) =>
+              guardFormulaText(
+                cellText(value),
+                value,
+                input.options.dsv.escapeFormulas,
+              ),
+            )
+            .join("\t"),
+        )
         .join(input.options.dsv.rowSeparator);
       break;
     case "tsv":

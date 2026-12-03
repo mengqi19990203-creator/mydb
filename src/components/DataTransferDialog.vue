@@ -35,6 +35,7 @@ const progress = ref<TransferProgress | null>(null);
 const mode = ref<"append" | "upsert" | "truncate">("append");
 const createMissing = ref(false);
 const confirmTruncate = ref(false);
+const truncateTyped = ref("");
 const cancelRequested = ref(false);
 const operationId = ref("");
 let loadToken = 0;
@@ -69,6 +70,15 @@ const targetConnection = computed(
   () => props.connections.find((item) => item.id === targetId.value) ?? null,
 );
 const targetReadOnly = computed(() => Boolean(targetConnection.value?.readOnly));
+const targetProduction = computed(
+  () => targetConnection.value?.environment === "production",
+);
+const truncateConfirmed = computed(() => {
+  if (mode.value !== "truncate") return true;
+  if (!targetProduction.value) return confirmTruncate.value;
+  const name = (targetConnection.value?.name ?? "").trim();
+  return name !== "" && truncateTyped.value.trim() === name;
+});
 const crossDriver = computed(
   () =>
     Boolean(targetConnection.value) &&
@@ -96,7 +106,7 @@ const canTransfer = computed(
     selectedTables.value.length > 0 &&
     !targetReadOnly.value &&
     !sameTarget.value &&
-    (mode.value !== "truncate" || confirmTruncate.value),
+    truncateConfirmed.value,
 );
 
 async function loadSourceTables() {
@@ -225,6 +235,7 @@ watch(
     mode.value = "append";
     createMissing.value = false;
     confirmTruncate.value = false;
+    truncateTyped.value = "";
     void refreshScope().then(() => {
       targetId.value = targetOptions.value[0]?.id ?? "";
       void loadSourceTables();
@@ -243,6 +254,13 @@ watch(
 
 watch([targetId, targetDatabase, targetSchema], () => {
   result.value = null;
+  confirmTruncate.value = false;
+  truncateTyped.value = "";
+});
+
+watch(mode, () => {
+  confirmTruncate.value = false;
+  truncateTyped.value = "";
 });
 
 onMounted(async () => {
@@ -427,7 +445,22 @@ onBeforeUnmount(() => {
             <input v-model="createMissing" type="checkbox" :disabled="transferring" />
             目标表不存在时按源表结构创建
           </label>
-          <label v-if="mode === 'truncate'" class="checkbox-row danger">
+          <label
+            v-if="mode === 'truncate' && targetProduction"
+            class="transfer-typed danger"
+          >
+            <span>
+              生产环境 · {{ targetConnection?.name }}：请输入目标连接名以确认清空
+            </span>
+            <input
+              v-model="truncateTyped"
+              autocomplete="off"
+              spellcheck="false"
+              :placeholder="targetConnection?.name ?? ''"
+              :disabled="transferring"
+            />
+          </label>
+          <label v-else-if="mode === 'truncate'" class="checkbox-row danger">
             <input v-model="confirmTruncate" type="checkbox" />
             我确认先清空目标表
           </label>
@@ -599,7 +632,19 @@ onBeforeUnmount(() => {
 }
 
 .checkbox-row.danger,
+.transfer-typed.danger,
 .message.error {
   color: var(--danger);
+}
+
+.transfer-typed {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.transfer-typed input {
+  padding: 6px 8px;
 }
 </style>

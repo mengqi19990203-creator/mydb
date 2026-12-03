@@ -76,12 +76,21 @@ pub(crate) fn write_json_atomic(path: &Path, raw: &str, label: &str) -> Result<(
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let temp_path = path.with_extension("json.tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+    // Random suffix + create_new: never reuse or follow a pre-existing path
+    // (e.g. a symlink planted in the config directory).
+    let temp_path = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     {
         use std::io::Write;
 
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

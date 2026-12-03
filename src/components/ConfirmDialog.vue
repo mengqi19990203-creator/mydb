@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 
 const props = defineProps<{
   open: boolean;
@@ -10,6 +10,8 @@ const props = defineProps<{
   cancelText?: string;
   extraText?: string;
   danger?: boolean;
+  /** When set, the user must type this text exactly before confirming. */
+  requiredText?: string;
 }>();
 
 const emit = defineEmits<{
@@ -18,8 +20,19 @@ const emit = defineEmits<{
   extra: [];
 }>();
 
+function confirm() {
+  if (canConfirm.value) emit("confirm");
+}
+
 const modalRef = ref<HTMLElement | null>(null);
 const cancelRef = ref<HTMLButtonElement | null>(null);
+const typedInputRef = ref<HTMLInputElement | null>(null);
+const typed = ref("");
+const canConfirm = computed(
+  () =>
+    !props.requiredText ||
+    typed.value.trim() === (props.requiredText ?? "").trim(),
+);
 
 function focusables(): HTMLElement[] {
   const modal = modalRef.value;
@@ -58,9 +71,10 @@ watch(
   () => props.open,
   async (open) => {
     if (open) {
+      typed.value = "";
       document.addEventListener("keydown", onKeydown, true);
       await nextTick();
-      cancelRef.value?.focus();
+      (typedInputRef.value ?? cancelRef.value)?.focus();
     } else {
       document.removeEventListener("keydown", onKeydown, true);
     }
@@ -85,6 +99,19 @@ onBeforeUnmount(() => {
       <h2>{{ title }}</h2>
       <p class="confirm-message">{{ message }}</p>
       <pre v-if="detail" class="confirm-detail">{{ detail }}</pre>
+      <label v-if="requiredText" class="confirm-typed">
+        <span>
+          请输入 <code>{{ requiredText }}</code> 以确认：
+        </span>
+        <input
+          ref="typedInputRef"
+          v-model="typed"
+          autocomplete="off"
+          spellcheck="false"
+          :placeholder="requiredText"
+          @keydown.enter.prevent="confirm"
+        />
+      </label>
       <div class="confirm-actions">
         <button
           ref="cancelRef"
@@ -103,7 +130,8 @@ onBeforeUnmount(() => {
         <button
           class="button"
           :class="danger === false ? 'primary' : 'danger'"
-          @click="emit('confirm')"
+          :disabled="!canConfirm"
+          @click="confirm"
         >
           {{ confirmText ?? "确认" }}
         </button>
@@ -111,3 +139,22 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.confirm-typed {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 20px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.confirm-typed code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-well);
+  color: var(--danger);
+  font-family: var(--font-mono);
+}
+</style>

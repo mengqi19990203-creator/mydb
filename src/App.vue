@@ -59,6 +59,10 @@ import {
   type ClosedTabSnapshot,
 } from "./lib/closed-tabs";
 import { clearMongoConsoleDraft } from "./lib/mongo-console";
+import {
+  environmentLabel,
+  isProductionConnection,
+} from "./lib/connection-environment";
 import type { DatasetSource, SavedDataset } from "./lib/datasets";
 import {
   findDangerousSql,
@@ -82,7 +86,11 @@ import {
   type PaletteItem,
   type PaletteRecentEntry,
 } from "./lib/command-palette";
-import { readClipboard, writeClipboard } from "./lib/clipboard";
+import {
+  readClipboard,
+  scheduleClipboardClear,
+  writeClipboard,
+} from "./lib/clipboard";
 import {
   formatDialect,
   formatGuard,
@@ -128,6 +136,7 @@ import {
 } from "./lib/shortcuts";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import packageInfo from "../package.json";
+import { useUpdater } from "./lib/updater";
 import {
   DEFAULT_LAYOUT,
   effectiveLayoutWidths,
@@ -155,6 +164,7 @@ import {
   summarizeConnectionError,
 } from "./lib/connection-health";
 import type { SqlNavigationPayload } from "./lib/sql-navigation";
+import { secureGetItem, secureSetItem } from "./lib/secure-storage";
 import {
   loadRightDockTab,
   saveRightDockTab,
@@ -538,9 +548,14 @@ const dangerousTab = computed(
       (tab) => tab.id === dangerousSqlRequest.value?.tabId,
     ) ?? null,
 );
+const dangerousConnection = computed(() =>
+  connectionFor(dangerousTab.value?.connectionId ?? ""),
+);
 const dangerousConnectionName = computed(
-  () =>
-    connectionFor(dangerousTab.value?.connectionId ?? "")?.name ?? "",
+  () => dangerousConnection.value?.name ?? "",
+);
+const dangerousProduction = computed(() =>
+  isProductionConnection(dangerousConnection.value),
 );
 const dangerousScope = computed(
   () =>
@@ -1507,6 +1522,25 @@ watch(selectedId, () => {
 const dialogOpen = ref(false);
 const aboutOpen = ref(false);
 const shortcutHelpOpen = ref(false);
+const {
+  open: updateOpen,
+  phase: updatePhase,
+  version: updateVersion,
+  notes: updateNotes,
+  error: updateError,
+  progress: updateProgress,
+  checkForUpdates,
+  install: installUpdate,
+  close: closeUpdate,
+} = useUpdater();
+
+function startUpdateCheck() {
+  void checkForUpdates();
+}
+
+function startUpdateInstall() {
+  void installUpdate();
+}
 const domModalOpen = ref(false);
 const paletteOpen = ref(false);
 const paletteRecent = ref<PaletteRecentEntry[]>(loadPaletteRecent());
@@ -1725,6 +1759,9 @@ const connectionChipTitle = computed(() => {
   if (!connection) return "未连接";
   const parts = [connection.name, connection.driver];
   if (connectionChipScope.value) parts.push(connectionChipScope.value);
+  if (connection.environment) {
+    parts.push(environmentLabel(connection.environment));
+  }
   if (connection.readOnly) parts.push("只读");
   return parts.join(" · ");
 });
@@ -2736,7 +2773,7 @@ function restoreQueryTabs(list: ConnectionConfig[]) {
   }
   tabsRestored = true;
   try {
-    const raw = window.localStorage.getItem(QUERY_TABS_STORAGE_KEY);
+    const raw = secureGetItem(QUERY_TABS_STORAGE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw) as {
       tabs?: StoredQueryTab[];
@@ -2833,7 +2870,7 @@ watch(queryTabsSnapshot, (value) => {
   window.clearTimeout(tabsSaveTimer);
   tabsSaveTimer = window.setTimeout(() => {
     try {
-      window.localStorage.setItem(QUERY_TABS_STORAGE_KEY, value);
+      secureSetItem(QUERY_TABS_STORAGE_KEY, value);
     } catch {
       // Local storage may be unavailable; tabs still work in memory.
     }
@@ -4474,13 +4511,15 @@ async function copyConnectionInfo(format: ConnectionInfoFormat) {
     askConfirm({
       title: "复制含密码的连接信息",
       message: `将把「${connection.name}」的密码写入剪贴板，确定继续？`,
-      detail: "剪贴板内容可能被其他应用读取，使用后请及时清除。",
+      detail:
+        "剪贴板内容可能被其他应用读取；复制后 60 秒内若未复制其他内容，将自动清空剪贴板。",
       confirmText: "复制",
       action: async () => {
         try {
           const info = await api.connectionInfo(connection.id, format, true);
           await writeClipboard(info);
-          status.value = "已复制含密码的连接信息";
+          scheduleClipboardClear(info, 60);
+          status.value = "已复制含密码的连接信息（剪贴板将在 60 秒后自动清除）";
         } catch (reason) {
           status.value = String(reason);
         }
@@ -5760,7 +5799,12 @@ async function runPreparedQueryOnTab(
   parameterCount = 0,
   displaySql?: string,
 ) {
-  if (dangerousConfirmEnabled.value) {
+  // Production connections always confirm destructive SQL; the global toggle
+  // only controls the weaker checkbox confirmation for other connections.
+  if (
+    dangerousConfirmEnabled.value ||
+    isProductionConnection(connectionFor(tab.connectionId))
+  ) {
     const finding = findDangerousSql(sqlText);
     if (finding) {
       dangerousSqlRequest.value = {
@@ -7232,6 +7276,10 @@ function onWindowKeydown(event: KeyboardEvent) {
       aboutOpen.value = false;
       return;
     }
+    if (updateOpen.value) {
+      closeUpdate();
+      return;
+    }
     if (layoutMenuOpen.value) {
       closeLayoutMenu();
       return;
@@ -8257,6 +8305,7 @@ const hasOpenModal = computed(
     databaseSearchOpen.value ||
     aboutOpen.value ||
     shortcutHelpOpen.value ||
+    updateOpen.value ||
     duplicateOpen.value ||
     groupPromptOpen.value ||
     unsavedWorkOpen.value ||
@@ -8314,6 +8363,7 @@ const modalBlockedActionIds = new Set([
   "toggle-fullscreen",
   "about",
   "shortcut-help",
+  "check-updates",
 ]);
 
 function blockedByModal(id: string | undefined): boolean {
@@ -8567,7 +8617,7 @@ const appMenus = computed<MenuBarMenu[]>(() => {
         { separator: true },
         {
           id: "dangerous-confirm",
-          label: "危险 SQL 二次确认",
+          label: "危险 SQL 二次确认（生产连接始终开启）",
           checked: dangerousConfirmEnabled.value,
           action: toggleDangerousConfirm,
         },
@@ -8779,6 +8829,15 @@ const appMenus = computed<MenuBarMenu[]>(() => {
           disabledReason: modalDisabledReason("about"),
           action: () => {
             aboutOpen.value = true;
+          },
+        },
+        {
+          id: "check-updates",
+          label: "检查更新…",
+          disabled: blockedByModal("check-updates"),
+          disabledReason: modalDisabledReason("check-updates"),
+          action: () => {
+            void checkForUpdates();
           },
         },
         {
@@ -9265,6 +9324,12 @@ async function bindMenuEvents() {
       },
     ],
     [
+      "menu:check-updates",
+      () => {
+        void checkForUpdates();
+      },
+    ],
+    [
       "menu:shortcut-help",
       () => {
         shortcutHelpOpen.value = true;
@@ -9414,10 +9479,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (tabsRestored && !standaloneQueryWindow) {
     try {
-      window.localStorage.setItem(
-        QUERY_TABS_STORAGE_KEY,
-        queryTabsSnapshot.value,
-      );
+      secureSetItem(QUERY_TABS_STORAGE_KEY, queryTabsSnapshot.value);
     } catch {
       // Ignore storage failures on shutdown.
     }
@@ -9487,6 +9549,13 @@ onBeforeUnmount(() => {
           <span class="status-dot" :class="connectionStatus"></span>
           <span class="connection-state" :class="connectionStatus">
             {{ connectionStatusLabel }}
+          </span>
+          <span
+            v-if="selected.environment"
+            class="environment-badge"
+            :class="selected.environment"
+          >
+            {{ environmentLabel(selected.environment) }}
           </span>
           <span v-if="selected.readOnly" class="readonly-badge">只读</span>
         </span>
@@ -9561,6 +9630,17 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </header>
+
+    <div
+      v-if="isProductionConnection(selected)"
+      class="production-banner"
+      role="status"
+    >
+      <Icon name="warning" :size="14" />
+      <span>
+        生产环境 · {{ selected?.name }}。危险 SQL 必须输入连接名确认；未开启只读时，写操作会直接作用于真实数据。
+      </span>
+    </div>
 
     <div class="app-body">
       <aside
@@ -9696,6 +9776,14 @@ onBeforeUnmount(() => {
                 <span class="connection-meta">
                   <span class="connection-name-row">
                     <span class="connection-name" :title="connection.name">{{ connection.name }}</span>
+                    <span
+                      v-if="connection.environment"
+                      class="connection-environment"
+                      :class="connection.environment"
+                      :title="`${environmentLabel(connection.environment)}环境`"
+                    >
+                      {{ environmentLabel(connection.environment) }}
+                    </span>
                     <span
                       v-if="connection.readOnly"
                       class="connection-readonly"
@@ -10108,6 +10196,7 @@ onBeforeUnmount(() => {
             :connection-name="selected?.name"
             :database="mongoDatabase ?? selected?.database"
             :read-only="Boolean(selected?.readOnly)"
+            :production="isProductionConnection(selected)"
             @database-change="handleMongoDatabaseChange"
             @object-change="handleMongoObjectChange"
             @status="status = $event"
@@ -10120,6 +10209,7 @@ onBeforeUnmount(() => {
             :connection-name="selected?.name"
             :database="redisDatabase ?? selected?.database"
             :read-only="Boolean(selected?.readOnly)"
+            :production="isProductionConnection(selected)"
             @database-change="handleRedisDatabaseChange"
             @key-change="handleRedisKeyChange"
             @open-settings="settingsOpen = true"
@@ -10160,6 +10250,8 @@ onBeforeUnmount(() => {
               :locate-reason="objectLocateReason"
               :locate-scope="objectLocateScope"
               :read-only="Boolean(selected?.readOnly)"
+              :connection-name="selected?.name ?? ''"
+              :production="isProductionConnection(selected)"
               @toggle="toggleObjects"
               @select="openTable"
               @select-structure="openTableStructure"
@@ -10776,6 +10868,87 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div
+      v-if="updateOpen"
+      class="modal-backdrop"
+      @click.self="closeUpdate"
+    >
+      <div
+        class="modal confirm-modal update-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="检查更新"
+      >
+        <h2>检查更新</h2>
+        <p v-if="updatePhase === 'checking'" class="update-status">
+          正在检查最新版本…
+        </p>
+        <p v-else-if="updatePhase === 'latest'" class="update-status">
+          当前已是最新版本（{{ packageInfo.version }}）。
+        </p>
+        <template v-else-if="updatePhase === 'available'">
+          <p class="update-status">
+            发现新版本 <strong>{{ updateVersion }}</strong>
+            （当前 {{ packageInfo.version }}）。
+          </p>
+          <pre v-if="updateNotes" class="update-notes">{{ updateNotes }}</pre>
+          <p class="update-hint">
+            安装包会校验签名和 SHA 值后再覆盖当前版本，安装完成后需手动重新打开 mydb。
+          </p>
+        </template>
+        <template v-else-if="updatePhase === 'downloading'">
+          <p class="update-status">
+            正在下载并安装 {{ updateVersion }}…
+          </p>
+          <div
+            class="update-progress"
+            role="progressbar"
+            aria-label="下载进度"
+            :aria-valuenow="Math.round(updateProgress * 100)"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <span
+              :style="{ width: `${Math.round(updateProgress * 100)}%` }"
+            ></span>
+          </div>
+        </template>
+        <p v-else-if="updatePhase === 'installed'" class="update-status">
+          版本 {{ updateVersion }} 已安装，重新打开 mydb 后生效。
+        </p>
+        <template v-else-if="updatePhase === 'error'">
+          <p class="update-status update-error">{{ updateError }}</p>
+          <p class="update-hint">
+            可以稍后重试，或到 GitHub Releases 手动下载安装包。
+          </p>
+        </template>
+        <div class="confirm-actions">
+          <button
+            v-if="updatePhase === 'error'"
+            class="button ghost"
+            @click="startUpdateCheck"
+          >
+            重试
+          </button>
+          <button
+            v-else-if="updatePhase === 'available'"
+            class="button primary"
+            @click="startUpdateInstall"
+          >
+            下载并安装
+          </button>
+          <button
+            class="button"
+            :class="updatePhase === 'available' ? 'ghost' : 'primary'"
+            :disabled="updatePhase === 'downloading'"
+            @click="closeUpdate"
+          >
+            {{ updatePhase === 'installed' ? '完成' : '关闭' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <ConnectionDialog
       :open="dialogOpen"
       :editing="editing"
@@ -11181,6 +11354,7 @@ onBeforeUnmount(() => {
       :sql="dangerousSqlRequest?.displaySql ?? dangerousSqlRequest?.sql ?? ''"
       :message="dangerousSqlRequest?.finding.message ?? ''"
       :high-risk="dangerousSqlRequest?.finding.highRisk ?? false"
+      :production="dangerousProduction"
       :connection-name="dangerousConnectionName"
       :scope="dangerousScope"
       @confirm="confirmDangerousSql"
@@ -11214,6 +11388,8 @@ onBeforeUnmount(() => {
       :connection-id="selectedId ?? ''"
       :driver="selected?.driver ?? 'sqlite'"
       :scope-label="connectionChipScope || selected.name"
+      :connection-name="selected?.name ?? ''"
+      :production="isProductionConnection(selected)"
       :read-only="Boolean(selected?.readOnly)"
       :initial-path="sqlScriptInitialPath"
       @close="

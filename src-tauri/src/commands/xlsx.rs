@@ -158,21 +158,27 @@ pub fn write_bytes_atomic(path: &str, contents: &[u8]) -> Result<u64, String> {
         .file_name()
         .ok_or_else(|| "导出路径缺少文件名".to_string())?;
     let parent = parent.unwrap_or_else(|| std::path::Path::new("."));
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
     let temp = parent.join(format!(
         ".{}.tmp-{}-{}",
         file_name.to_string_lossy(),
         std::process::id(),
-        stamp
+        uuid::Uuid::new_v4().simple()
     ));
 
-    std::fs::write(&temp, contents).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        format!("写入文件失败: {error}")
-    })?;
+    // create_new refuses to follow a pre-planted symlink or reuse an existing
+    // path; the random suffix rules out guessing the name in advance.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| format!("写入文件失败: {error}"))?;
+        file.write_all(contents).map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            format!("写入文件失败: {error}")
+        })?;
+    }
 
     if let Err(error) = std::fs::rename(&temp, path) {
         #[cfg(windows)]

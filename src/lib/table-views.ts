@@ -1,3 +1,4 @@
+import { secureGetItem, secureRemoveItem, secureSetItem } from "./secure-storage";
 import type { TableSort } from "./types";
 
 export const TABLE_VIEWS_KEY = "mydb.tableViews.v1";
@@ -153,7 +154,7 @@ function readStore(): StoredViews {
   if (typeof window === "undefined") return emptyStore();
   let raw: string | null = null;
   try {
-    raw = window.localStorage.getItem(TABLE_VIEWS_KEY);
+    raw = secureGetItem(TABLE_VIEWS_KEY);
     if (!raw) return emptyStore();
     const parsed = JSON.parse(raw) as Partial<StoredViews>;
     if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
@@ -192,7 +193,7 @@ function readStore(): StoredViews {
   } catch {
     if (raw) {
       try {
-        window.localStorage.removeItem(TABLE_VIEWS_KEY);
+        secureRemoveItem(TABLE_VIEWS_KEY);
       } catch {
         // Best effort: a corrupt store must not block the table.
       }
@@ -248,18 +249,13 @@ export function saveTableViewState(
     });
   }
   entries.sort((left, right) => right.updatedAt - left.updatedAt);
-  try {
-    window.localStorage.setItem(
-      TABLE_VIEWS_KEY,
-      JSON.stringify({
-        version: 1,
-        entries: entries.slice(0, MAX_TABLE_VIEW_SCOPES),
-      }),
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return secureSetItem(
+    TABLE_VIEWS_KEY,
+    JSON.stringify({
+      version: 1,
+      entries: entries.slice(0, MAX_TABLE_VIEW_SCOPES),
+    }),
+  );
 }
 
 export function tableViewSignature(config: {

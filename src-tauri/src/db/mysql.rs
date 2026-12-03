@@ -37,11 +37,12 @@ impl MySqlDriver {
         tunnel: Option<SshTunnel>,
     ) -> Result<Self, String> {
         let ssl_mode = match config.ssl_mode.as_str() {
+            "" | "disabled" => MySqlSslMode::Disabled,
             "preferred" => MySqlSslMode::Preferred,
             "required" => MySqlSslMode::Required,
             "verify-ca" => MySqlSslMode::VerifyCa,
             "verify-full" => MySqlSslMode::VerifyIdentity,
-            _ => MySqlSslMode::Disabled,
+            other => return Err(format!("不支持的 SSL 模式: {other}")),
         };
         let needs_ca = matches!(config.ssl_mode.as_str(), "verify-ca" | "verify-full");
         if needs_ca && config.ssl_ca_path.trim().is_empty() {
@@ -86,8 +87,21 @@ impl MySqlDriver {
                 .ssl_client_key(client_key);
         }
 
-        let pool = MySqlPoolOptions::new()
-            .max_connections(5)
+        let mut pool_options = MySqlPoolOptions::new().max_connections(5);
+        if config.read_only {
+            // The command layer already rejects writes; MySQL 5.6+ can also
+            // mark every new session read-only. Best-effort for compatible
+            // kernels that do not implement the statement.
+            pool_options = pool_options.after_connect(|connection, _| {
+                Box::pin(async move {
+                    let _ = sqlx::query("SET SESSION TRANSACTION READ ONLY")
+                        .execute(&mut *connection)
+                        .await;
+                    Ok::<(), sqlx::Error>(())
+                })
+            });
+        }
+        let pool = pool_options
             .connect_with(options)
             .await
             .map_err(|error| format!("连接 MySQL 失败: {error}"))?;
@@ -1930,7 +1944,9 @@ async fn mysql_event_ddl(pool: &MySqlPool, database: &str, name: &str) -> Result
     .ok_or_else(|| format!("事件不存在: {name}"))?;
 
     let text = |index: usize| row_text(&row, index).unwrap_or_default();
-    let literal = |value: &str| value.replace('\'', "''");
+    // Escape backslashes before quotes: under the default sql_mode a `\'`
+    // inside the generated literal would otherwise end the string early.
+    let literal = |value: &str| value.replace('\\', "\\\\").replace('\'', "''");
     let schedule = if text(1).eq_ignore_ascii_case("ONE TIME") {
         let at = text(2);
         if at.is_empty() {

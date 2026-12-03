@@ -19,6 +19,7 @@ import {
   saveAiSession,
   type AiChatTurn,
 } from "../lib/ai-session";
+import { redactErrorSecrets, redactSqlSecrets } from "../lib/redact";
 import { checkSql } from "../lib/sql-check";
 import { diffLines, type DiffRow } from "../lib/text-diff";
 import type {
@@ -292,8 +293,17 @@ function systemPrompt(): string {
   return parts.join("\n");
 }
 
+const redactedTargetSql = computed(() => redactSqlSecrets(targetSql.value));
+const redactedDatabaseError = computed(() =>
+  props.error ? redactErrorSecrets(props.error) : "",
+);
+
 function userPrompt(): string {
-  const sql = targetSql.value;
+  // Never ship credential literals to the AI provider; the model can explain
+  // or fix the statement without seeing the real password. Cached so typing
+  // does not re-run the scanner for the send-preview length.
+  const sql = redactedTargetSql.value;
+  const databaseError = redactedDatabaseError.value;
   const parts: string[] = [];
   if (mode.value === "interpret") {
     parts.push(
@@ -301,8 +311,8 @@ function userPrompt(): string {
         "请解读当前查询结果，说明数据分布、异常和下一步可以验证什么。",
     );
     if (sql) parts.push(`当前 SQL：\n${sql}`);
-    if (includeError.value && props.error) {
-      parts.push(`当前查询错误：\n${props.error}`);
+    if (includeError.value && databaseError) {
+      parts.push(`当前查询错误：\n${databaseError}`);
     }
     return parts.filter(Boolean).join("\n\n");
   }
@@ -314,8 +324,8 @@ function userPrompt(): string {
       `当前${language.value === "sql" ? " SQL" : "命令"}：\n${sql}`,
     );
   }
-  if (mode.value === "fix" && includeError.value && props.error) {
-    parts.push(`数据库错误：\n${props.error}`);
+  if (mode.value === "fix" && includeError.value && databaseError) {
+    parts.push(`数据库错误：\n${databaseError}`);
     parts.push(
       "请先用中文说明最可能的错误原因，再给出修正后的 SQL 或命令，放在代码块中；只做诊断与建议，不要声称已执行。",
     );

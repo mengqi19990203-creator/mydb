@@ -4,6 +4,65 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **应用内更新检查**：帮助菜单新增「检查更新…」，只在用户点击时请求 GitHub Releases 的 `latest.json`，不会后台联网。对话框显示新版本号、更新说明和下载进度，下载完成后用内置 minisign 公钥校验更新包签名，校验失败拒绝安装；安装完成提示手动重新打开 mydb。未配置更新签名密钥的发布不会产生更新产物，检查时会直接返回当前已是最新版本。
+- **连接环境标记与生产护栏**：连接配置新增「连接环境」（未标记 / 生产 / 预发 / 开发），生产连接在侧栏、标题栏显示红色「生产」徽标，并在窗口顶部常驻红色警示条；执行缺少 WHERE 的 UPDATE / DELETE、DROP、TRUNCATE、DROP COLUMN 等危险 SQL 时，生产连接必须输入连接名才能确认（不受「危险 SQL 二次确认」总开关影响），普通连接保留原有的复选框确认。SQL 编辑器与 SQL 文件执行两条路径都生效。Redis 命令控制台在生产连接下执行 FLUSHALL、FLUSHDB、SHUTDOWN、DEBUG、CONFIG SET、SCRIPT FLUSH、CLUSTER RESET 等高风险命令时同样必须输入连接名，并额外对 KEYS、MONITOR 给出生产环境性能警告。对象树的删除 / 清空 / 截断与批量维护、数据导入传输的「先清空目标表」、MongoDB 控制台的集合级写命令确认也统一套用：目标连接为生产时改为输入连接名确认。后端保存连接时会规范化环境标记并拒绝未知值，旧版 `connections.json` 缺少该字段时自动按「未标记」加载。
+- **只读连接的会话级兜底**：SQLite、MySQL、PostgreSQL 的只读连接在建立每条池内连接时，会额外尝试设置会话级只读（`PRAGMA query_only = ON`、`SET SESSION TRANSACTION READ ONLY`、`SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`），作为命令层拦截之外的纵深防御；兼容内核不支持该语句时不会阻断连接，命令层仍会拒绝写入。Redis / MongoDB 没有等价的会话级开关，继续依赖命令层与数据库账号权限。
+- **执行历史与本地敏感数据加密**：应用首次使用时生成一把随机 256 位 AES-GCM 密钥并保存在操作系统钥匙串（Debug 构建沿用开发版凭据文件）。`history.json` 整体加密保存；WebView localStorage 中的查询标签 SQL、SQL 片段 / 收藏脚本、已保存数据集、MongoDB 控制台草稿、AI 对话记录、表视图与数据库文档也使用同一把密钥加密。旧版本留下的明文历史与 localStorage 值会在下一次读取时透明迁移为密文。密钥丢失（例如重置钥匙串）后旧数据无法解密：历史面板会提示读取失败而不会覆盖原文件；前端保留原密文、拒绝在无密钥时覆盖，并把解密失败的旧值另存到 `<原键名>.undecryptable` 后再写入新值。主题、字体、窗口布局等纯界面配置仍为明文。
+
+### 修复
+
+- **MongoDB 控制台只读模式绕过**：只读连接此前只拦截 `insert` / `update` / `delete` 等方法调用，`db.runCommand` / `adminCommand` 可执行任意写命令（如 `createUser`、`drop`、`$out` 聚合）。现在只读连接只允许白名单内的诊断类原始命令（`ping`、`serverStatus`、`listCollections`、`count` 等），其余一律拒绝；`aggregate` 管道含 `$out` / `$merge` 时无论是否只读都拒绝执行。补充回归测试。
+- **对象搜索 LIKE 转义不完整**：MySQL 库内对象搜索把用户输入直接拼进 `LIKE '...'` 字面量，仅转义单引号；默认 `sql_mode` 下反斜杠会转义引号，`\' OR 1=1 --` 这类输入可改变语法结构。现在先移除 NUL、再转义反斜杠与单引号，补充测试。
+- **剪贴板 / HTML 报告的公式注入补漏**：查询结果、表数据、结果对比、转置、图表数据、MongoDB 结果复制到剪贴板以及数据集 HTML 报告此前未做公式防护，恶意的单元格文本（以 `=`、`+`、`-`、`@` 开头）粘贴进 Excel 会触发公式或 DDE。所有复制格式与 HTML 报告统一走 CSV 公式注入防护，受设置中心「安全」开关控制（默认开启）。
+- **复制格式的公式防护开关失效**：`copy-extractor` 的 DSV / HTML / 原始文本复制路径自带一套弱转义且在传参时被写死为关闭，设置中心开关对这些复制格式不起作用；改为统一使用 `csv-safety` 的防护规则并读取开关状态。
+- **SSL 模式静默降级**：连接配置的 `ssl_mode` 为未知值（如手改 `connections.json` 写成 `require`）时，MySQL、PostgreSQL 与 Redis 驱动会回退为明文连接；保存连接时也不校验取值。现在保存与连接两处都只接受规定取值（SQL 为 `disabled` / `preferred` / `required` / `verify-ca` / `verify-full`，Redis 为 `disabled` / `required`），未知值直接报错；连接信息中的 Redis URL / CLI 也会按实际 TLS 状态显示 `rediss://` 与 `--tls`。
+- **复制含密码连接信息缺少后端确认**：`connection_info` 命令忽略前端的 `includePassword` 参数，只要请求 `UrlWithPassword` 格式就读取并返回密码。现在必须显式传 `includePassword: true`（前端仅在二次确认后发送），否则返回错误。
+- **MySQL 事件 DDL 字面量转义不完整**：服务器不支持 `SHOW CREATE EVENT` 时，由 `information_schema` 拼装的近似 DDL 只把单引号加倍，默认 `sql_mode` 下含反斜杠的注释 / 时间值可提前结束字符串；改为先转义反斜杠再转义单引号。
+- **只读模式 MySQL 可执行注释绕过**：MySQL 会执行 `/*! ... */` 与 `/*!50000 ... */` 注释体内的 SQL，原只读分类器把它们当普通注释剥掉，`SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */` 会被误判为只读语句。现在只读连接遇到 MySQL 可执行注释直接拒绝，并补充回归测试。
+- **只读模式 MySQL `sql_mode` 绕过**：`NO_BACKSLASH_ESCAPES` 下反斜杠不再转义引号，`ANSI_QUOTES` 下双引号是标识符；只读分类器此前只按默认 `sql_mode` 解释剥离字符串，`SELECT 'a\'; DELETE FROM t; -- '` 或 `SELECT "load_file"('/etc/passwd')` 可能被误判为只读。现在 MySQL 语句同时按默认模式与 `NO_BACKSLASH_ESCAPES` 两种字符串语义各检查一遍，双引号内容也保留参与危险函数扫描，任一解释下不是只读就拒绝；补充回归测试。
+- **数据库文档 Markdown 导出的 HTML 注入**：Markdown 查看器通常允许原始 HTML，表名 / 字段名 / 索引 / 外键 / 注释等来自数据库的文本直接写入报告时可能被当作 HTML 执行。Markdown 与 HTML 导出统一对这些文本做 HTML 转义，正常字符显示不变。
+- **AI Base URL 可能明文发送密钥**：此前只在前端提示公网 `http://` 端点的风险，后端仍会照常发送。现在 Rust 端在保存 Key、对话、流式对话与获取模型列表前统一校验 Base URL：公网 HTTP 直接拒绝并提示改用 HTTPS，仅 localhost、回环、RFC 1918 内网与 IPv6 ULA 地址允许明文 HTTP，本地 Ollama / 局域网自建端点不受影响。
+- **MongoDB 备份恢复可被符号链接引向任意文件**：备份清单虽已拒绝路径分隔符，但恢复读取时仍会跟随符号链接；现在用 `symlink_metadata` 拒绝符号链接和非普通文件；导出集合数据文件改用 `create_new` 独占创建，避免备份目录中的预置链接在写入时被跟随。
+- **只读模式方括号标识符绕过**：SQLite 允许用 `[name]` 引用标识符，`SELECT [load_extension]('/tmp/evil')` 是真实函数调用，但只读分类器在扫描危险函数时丢弃了方括号内容，可绕过 `load_extension` / `readfile` / `writefile` 拦截。现在与 `"..."`、`` `...` `` 一致保留标识符内容参与调用扫描，补充正反用例。
+- **AI 请求可能被跳转降级或转发**：AI 命令使用的 HTTP 客户端此前跟随任意 30x 跳转，恶意或被攻破的端点可把 HTTPS 请求降级为明文 HTTP，或把 API Key 与 SQL 转发到其他主机。现在只跟随与原始请求完全同源（协议、主机、端口一致）的跳转，其余直接拒绝，并补充跳转策略单测。
+- **对象导出可能留下半截文件或跟随符号链接**：对象树导出（CSV / JSON / SQL / DDL）此前直接打开目标路径写入，取消或失败会留下不完整文件，目标路径若是预置符号链接还会写到其他文件；MongoDB GridFS 下载同样直接写目标路径。现在统一先写同目录随机临时文件，成功后再 rename 覆盖目标，失败或取消时清理临时文件并保留原文件。
+- **开发版凭据临时文件可预测**：macOS Debug 构建的 `dev-credentials.json` 临时文件使用 `进程号 + 纳秒` 命名并允许覆盖，理论上可被预置路径干扰，写入失败时还会残留含密码的临时文件；改为随机 UUID + `create_new`，失败时删除临时文件。
+- **执行历史明文保存凭据**：`CREATE USER ... IDENTIFIED BY`、`ALTER USER / ROLE ... PASSWORD`、`SET PASSWORD` 等语句此前原样写入 `history.json`，密码会长期留在磁盘。现在写入前把凭据字面量替换为 `***`（保留语句结构与引号），包含 `IDENTIFIED BY` / `IDENTIFIED WITH` / `SET PASSWORD` 的错误信息也会截断并标注「凭据已隐藏」；打开历史面板时会对旧版本留下的记录做一次性清理。
+- **AI 请求携带数据库凭据**：AI 对话框会把当前 SQL 与数据库错误原样发给用户配置的提供商，`CREATE USER ... IDENTIFIED BY '...'` 中的密码以及带 `IDENTIFIED BY` / `SET PASSWORD` 字面量的错误回显会离开本机。现在发送前在本地按与执行历史相同的规则脱敏：凭据字面量替换为 `***`，错误按关键字截断并标注「凭据已隐藏」；「发送预览」显示脱敏后的实际请求内容。普通查询、含 `password` 字段的 SELECT 不受影响。
+- **只读模式 `EXPLAIN ANALYSE` 绕过**：PostgreSQL 接受 `ANALYSE` 作为 `ANALYZE` 的拼写，`EXPLAIN ANALYSE` 会实际执行语句，而只读分类器此前只检查 `ANALYZE`。现在两种拼写都拒绝，并补充回归用例。
+- **MongoDB 备份读取仍可被符号链接竞态利用**：清单与集合文件此前先 `symlink_metadata` 检查、后按路径打开，攻击者可在两步之间把文件替换为符号链接。现在 Unix 用 `O_NOFOLLOW` 直接打开（Windows 保留 `symlink_metadata` 检查），关闭检查与打开之间的窗口。
+
+### 优化
+
+- **发布签名与自动更新产物**：`release-installers` 工作流支持可选的 Apple Developer ID 签名 + 公证（`APPLE_CERTIFICATE` / `APPLE_CERTIFICATE_PASSWORD` / `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID`）与 Windows Authenticode 签名（`WINDOWS_CERTIFICATE` / `WINDOWS_CERTIFICATE_PASSWORD`），缺少 Secrets 时保持原有未签名出包流程；配置 `TAURI_SIGNING_PRIVATE_KEY` 后自动追加 `createUpdaterArtifacts`，上传 macOS `*.app.tar.gz` + `.sig`、NSIS `.exe.sig`，并由校验任务生成、上传 `latest.json`；`SHA256SUMS.txt` 纳入 `*.app.tar.gz`。README / SECURITY 补充签名配置、更新通道与私钥保管说明；`.gitignore` 忽略 CI 生成的 `tauri-build-config.json`。
+- **发布产物校验**：Release 工作流新增 `SHA256SUMS.txt` 与每个安装包的 `.sha256` 文件，构建完成后自动生成并上传；README 补充校验命令。
+- **发布工作流加固**：第三方 Actions 固定到 commit SHA（注释保留版本），macOS / Windows 构建设置 90 分钟超时，校验任务 10 分钟超时，避免构建挂起长期占用 runner。
+- **安全文档**：新增 `SECURITY.md`，说明信任边界、凭据 / 网络 / WebView / SQL / AI 数据处理、只读模式的边界、发布完整性与已知限制；README 新增「安全」小节和安装包校验说明。仓库已启用 GitHub 私有漏洞报告，`SECURITY.md` 中的报告入口可直接使用。
+- **含密码连接信息复制后自动清空剪贴板**：「复制含密码 URL」仍保留二次确认，复制成功后启动 60 秒计时；到时若剪贴板内容未被替换就清空，用户期间复制了别的内容则不覆盖，减少密码在剪贴板中长时间残留。
+- **依赖与供应链自动化**：新增 `.github/dependabot.yml`（npm、Cargo、GitHub Actions 每周检查更新）与 `security-audit` 工作流（每周及手动运行 `npm audit` 与 `cargo audit`，Actions 固定 commit SHA、权限仅 `contents: read`）；`SECURITY.md` 同步补充这些措施与 GitHub secret scanning / push protection 状态。
+
+### 内部
+
+- **应用内更新实现**：`src-tauri/Cargo.toml` 新增 `tauri-plugin-updater`，`lib.rs` 注册插件并在帮助菜单加入「检查更新…」，capability 增加 `updater:default`，`tauri.conf.json` 写入 minisign 公钥与 GitHub `latest.json` 端点（`createUpdaterArtifacts` 不写入主配置，避免本地无密钥构建失败）；前端新增 `src/lib/updater.ts`（`useUpdater` 组合式函数，管理检查 / 下载 / 安装状态与进度），`App.vue` 接入菜单、Esc 关闭、模态框互斥与失败重试，`styles.css` 补充进度条与说明样式；`package.json` 新增 `@tauri-apps/plugin-updater`。
+- **更新清单生成脚本**：新增 `scripts/make-latest-json.mjs`，从已上传的签名产物生成 `latest.json`（universal macOS 包同时登记 `darwin-aarch64` / `darwin-x86_64`，NSIS 登记 `windows-x86_64`），缺少签名产物时跳过并返回 0；已用伪造产物验证生成结果与空目录分支。
+- **连接环境标记**：`ConnectionConfig` 新增 `environment` 字段（serde 默认空串，兼容旧配置），`validate_config` 统一小写化并拒绝未知值；前端新增 `src/lib/connection-environment.ts`，连接对话框、侧栏、标题栏、生产警示条与危险 SQL 对话框共用同一套标签 / 判定逻辑。`ConfirmDialog` 新增可选的 `requiredText` 输入确认，Redis 高风险命令、对象树删除 / 清空 / 截断 / 批量维护复用它；`ObjectBrowser` / `MongoWorkspace` 增加 `connectionName` / `production` 透传，MongoDB 控制台确认框在生产连接下切换为输入连接名。补充环境标记规范化与 SQLite 会话只读单测。
+- `db::sql_guard` 补充 MySQL 可执行注释拒绝逻辑的单元测试（普通块注释与优化器提示仍然放行）。
+- **MySQL 只读分类双解析**：`strip_sql` 增加反斜杠转义开关，`ensure_read_only_sql` 对 MySQL 分别按默认模式与 `NO_BACKSLASH_ESCAPES` 各分类一次；双引号内容在调用扫描中按标识符保留（覆盖 `ANSI_QUOTES`），补充按模式分歧构造的攻击用例。
+- **原子写入临时文件加固**：设置文件、导出文件、二进制 / 文本导出与 MongoDB 备份清单的临时文件改用随机后缀并以 `create_new` 独占创建，避免可预测的临时文件名被预置符号链接后写入任意路径；写入失败时的清理逻辑不变。
+- **依赖漏洞扫描（2026-12-03）**：`npm audit --omit=dev`（公共 registry）0 个漏洞；`cargo audit` 扫描 750 个 Rust 依赖 0 个漏洞，7 条警告均为未维护 / 仅 Linux 目标 / 已弃用版本提示（chrono、proc-macro-error、zbus_names、zvariant、zvariant_derive、glib、pin-project-lite），没有已发布 macOS / Windows 安装包中的可利用漏洞报告。
+- **Rust 后端禁止 unsafe**：`src-tauri/src/lib.rs` 增加 crate 级 `#![forbid(unsafe_code)]`，把「后端没有手写 unsafe」从约定变成不可被局部 `allow` 覆盖的编译期约束；当前全部代码通过检查。补充 AI Base URL 校验与 MongoDB 备份符号链接拒绝的单元测试。
+- **安全文档更新**：`SECURITY.md` 补充 localStorage 实际保存范围（SQL 片段、已保存数据集、MongoDB 控制台历史）、AI Base URL 校验、剪贴板自动清空、MongoDB 备份符号链接处理、自动化依赖审计，以及自建 Tauri command 没有逐命令 ACL 的边界说明；本机静态加密落地后更新「凭据处理」与「已知限制」：说明密钥保管、明文迁移、密钥丢失后果与「加密只保护静态文件」的边界。
+- **安全文档补充远程来源与跳转边界**：`SECURITY.md` 说明 Tauri 2.12 的 remote-origin 保护（未声明 `remote` 的 capability 不会把自定义 command 暴露给远程页面）与 AI 请求的同源跳转限制；对象导出与 GridFS 下载的原子写入说明同步更新。
+- `db::sql_guard` 新增方括号标识符用例（`SELECT [load_extension](...)` 拒绝、`SELECT [note] FROM t` 放行）；`commands::ai` 新增跳转策略单测（同源跟随、跨域 / 跨端口 / HTTPS→HTTP 拒绝）；`EXPLAIN ANALYSE` 补充拒绝用例。
+- **执行历史脱敏**：新增 `redact` 模块，识别注释、字符串、quoted identifier 与 dollar-quote 后遮蔽凭据字面量；`history::save_file` 落盘前统一脱敏，`load` 对旧记录做一次性清理。新增 8 个脱敏单测与 2 个历史落盘 / 迁移测试。
+- **本机静态加密实现**：Rust 新增 `local_crypto` 模块（`aes-gcm` + `base64` + `rand`，钥匙串 `local-storage` / `key` 条目缓存于 `OnceLock`，信封格式 `mydb:v1:<nonce>:<ciphertext>`），暴露 `local_storage_key` 命令；`history` 读写透明加解密，`cfg(test)` 下保持明文以免单测访问钥匙串，另有注入密钥的往返 / 篡改 / 错误密钥单测。前端新增 `src/lib/secure-storage.ts`（`@noble/ciphers` 同步 AES-GCM，`main.ts` 在挂载前取密钥，取不到时回退明文保证可用），`ai-session` 改为首次调用时懒加载，`datasets` / `mongo-console` / `sql-snippets` / `sql-files` / `table-views` / `database-docs` / 查询标签迁移到加密读写；无密钥时不覆盖已有密文，解密失败先备份 `<键名>.undecryptable`。
+- **AI 请求脱敏**：新增前端 `src/lib/redact.ts`，与 Rust `redact` 模块保持同一套规则；`AiSqlDialog` 在组装提示词时对当前 SQL 与数据库错误应用，发送预览同步显示脱敏后的内容。
+- **MongoDB 备份读取加固**：`commands::restore` 的 `manifest.json` 与集合数据文件改用 `O_NOFOLLOW` 打开（非 Unix 保留符号链接检查）；`src-tauri/Cargo.toml` 新增仅 Unix 使用的 `libc` 直接依赖。
+- **后端代码精简（安全批次）**：`db::sql_guard` 的危险函数扫描只做一次小写转换，且 MySQL 第二种字符串语义仅在语句含反斜杠时复查；`history` 抽出 `scrub` / `write_file`，打开历史时不再重复脱敏；MongoDB 聚合校验抽出 `pipeline_from_stages`，控制台改为直接复用、不再做 JSON 序列化往返；`commands::data` 的二进制 / 文本导出改走共享原子写入，`keychain` 的开发版凭据复用配置文件的原子写入；`connections` 的 Redis TLS 判定收敛为一个谓词。导出与开发版凭据写入失败时的提示文案改为共享写入器的措辞。
+- **前端代码精简（安全批次）**：`AiSqlDialog` 用 computed 缓存脱敏后的 SQL / 错误，输入时不再重复扫描；`clipboard` 去掉多余的 `clearValue` 状态，计时器闭包直接捕获待清空文本；`ResultTranspose` 的行 / 全量复制共用同一公式防护单元格函数，行为不变。
+
 ## [0.15.0] - 2026-12-02
 
 ### 新增

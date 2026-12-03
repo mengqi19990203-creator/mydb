@@ -21,6 +21,11 @@ import {
   writeClipboardHtml,
 } from "../lib/clipboard";
 import {
+  guardFormulaText,
+  guardedClipboardText,
+  loadCsvFormulaGuard,
+} from "../lib/csv-safety";
+import {
   COPY_EXTRACTOR_IDS,
   buildCopyResult,
   copyExtractorLabel,
@@ -1007,12 +1012,15 @@ function copySelection(withHeader: boolean) {
   const columnNames = columns.map(
     (column) => props.result?.columns[column] ?? "",
   );
+  const formulaGuard = loadCsvFormulaGuard();
   const lines: string[] = [];
-  if (withHeader) lines.push(columnNames.map(tsvValue).join("\t"));
+  if (withHeader) {
+    lines.push(columnNames.map((name) => tsvValue(name, formulaGuard)).join("\t"));
+  }
   for (let row = rows[0]; row <= rows[1]; row += 1) {
     lines.push(
       columns
-        .map((column) => tsvValue(sortedRows.value[row]?.[column]))
+        .map((column) => tsvValue(sortedRows.value[row]?.[column], formulaGuard))
         .join("\t"),
     );
   }
@@ -1255,8 +1263,8 @@ function copyValue(value: unknown): string {
   return formatCell(value);
 }
 
-function tsvValue(value: unknown): string {
-  const text = copyValue(value);
+function tsvValue(value: unknown, formulaGuard: boolean): string {
+  const text = guardFormulaText(copyValue(value), value, formulaGuard);
   if (/[\t\n\r"]/.test(text)) {
     return `"${text.replaceAll('"', '""')}"`;
   }
@@ -1421,7 +1429,10 @@ function viewDetailValue(index: number) {
 function copyDetailValue(index: number) {
   const field = detailFields.value[index];
   if (!field) return;
-  void writeClipboard(copyValue(field.value), `已复制 ${field.name}`);
+  void writeClipboard(
+    guardedClipboardText(copyValue(field.value), field.value),
+    `已复制 ${field.name}`,
+  );
 }
 
 function copyDetailRowJson() {
@@ -1635,15 +1646,20 @@ function menuCellValue(): unknown {
 }
 
 function copyCell() {
-  void writeClipboard(copyValue(menuCellValue()), "已复制单元格");
+  const value = menuCellValue();
+  void writeClipboard(
+    guardedClipboardText(copyValue(value), value),
+    "已复制单元格",
+  );
 }
 
 function copyDisplayCell() {
   const menu = cellMenu.value;
   if (!menu) return;
   const value = sortedRows.value[menu.rowIndex]?.[menu.colIndex];
+  const text = displayCell(value, menu.colIndex).text;
   void writeClipboard(
-    displayCell(value, menu.colIndex).text,
+    guardedClipboardText(text, text),
     "已复制显示值（原始值仍保留在数据库和导出中）",
   );
 }
@@ -1652,8 +1668,9 @@ function copyRow() {
   const menu = cellMenu.value;
   const row = menu ? sortedRows.value[menu.rowIndex] : undefined;
   if (!row) return;
+  const formulaGuard = loadCsvFormulaGuard();
   const text = visibleColumns.value
-    .map((column) => tsvValue(row[column.index]))
+    .map((column) => tsvValue(row[column.index], formulaGuard))
     .join("\t");
   void writeClipboard(text, "已复制整行");
 }
@@ -1740,9 +1757,12 @@ function getSnapshotData() {
 function copyAll() {
   const snapshot = buildExportSnapshot();
   if (!snapshot) return;
-  const header = snapshot.columns.map(tsvValue).join("\t");
+  const formulaGuard = loadCsvFormulaGuard();
+  const header = snapshot.columns
+    .map((name) => tsvValue(name, formulaGuard))
+    .join("\t");
   const body = snapshot.rows.map((row) =>
-    row.map((value) => tsvValue(value)).join("\t"),
+    row.map((value) => tsvValue(value, formulaGuard)).join("\t"),
   );
   void writeClipboard([header, ...body].join("\n"), "已复制全部结果");
 }

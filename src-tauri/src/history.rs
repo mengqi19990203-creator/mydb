@@ -4,6 +4,7 @@
 // retention limit options) and src-tauri/src/commands/history.rs
 // (delete_history_entry ordering: persist before notifying the UI).
 
+use crate::redact;
 use crate::settings;
 use crate::settings::AppSettings;
 use serde::{Deserialize, Serialize};
@@ -55,14 +56,48 @@ fn load_file(path: &Path) -> Result<Vec<HistoryEntry>, String> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
+    let raw = crate::local_crypto::decrypt_if_needed(&raw)
+        .map_err(|error| format!("读取执行历史失败: {error}"))?;
 
     serde_json::from_str(&raw).map_err(|error| format!("解析执行历史失败: {error}"))
 }
 
-fn save_file(path: &Path, entries: &[HistoryEntry]) -> Result<(), String> {
+/// Masks credential literals in place and reports whether anything changed.
+fn scrub(entries: &mut [HistoryEntry]) -> bool {
+    let mut changed = false;
+    for entry in entries {
+        let sql = redact::redact_sql_secrets(&entry.sql);
+        if sql != entry.sql {
+            entry.sql = sql;
+            changed = true;
+        }
+        if let Some(error) = entry.error.as_mut() {
+            let redacted = redact::redact_error_secrets(error);
+            if redacted != *error {
+                *error = redacted;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn write_file(path: &Path, entries: &[HistoryEntry]) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(entries)
         .map_err(|error| format!("序列化执行历史失败: {error}"))?;
+    let raw = crate::local_crypto::encrypt_optional(&raw)
+        .map_err(|error| format!("加密执行历史失败: {error}"))?;
     settings::write_json_atomic(path, &raw, "执行历史")
+}
+
+fn save_file(path: &Path, entries: &[HistoryEntry]) -> Result<(), String> {
+    // History is written automatically and may contain credential-changing
+    // statements. Scrub the persisted copy (including older entries that are
+    // rewritten by retention / delete operations) so passwords do not stay in
+    // `history.json` in clear text.
+    let mut scrubbed = entries.to_vec();
+    scrub(&mut scrubbed);
+    write_file(path, &scrubbed)
 }
 
 fn trim_entries(entries: &mut Vec<HistoryEntry>, limit: usize) {
@@ -72,7 +107,19 @@ fn trim_entries(entries: &mut Vec<HistoryEntry>, limit: usize) {
 }
 
 pub fn load(app: &AppHandle) -> Result<Vec<HistoryEntry>, String> {
-    load_file(&history_path(app)?)
+    load_scrubbed(&history_path(app)?)
+}
+
+/// Reads history and rewrites it once if an entry still contains a credential
+/// literal (written before history redaction was introduced).
+fn load_scrubbed(path: &Path) -> Result<Vec<HistoryEntry>, String> {
+    with_lock(|| {
+        let mut entries = load_file(path)?;
+        if scrub(&mut entries) {
+            write_file(path, &entries)?;
+        }
+        Ok(entries)
+    })
 }
 
 pub fn retention_limit(app: &AppHandle) -> usize {
@@ -240,6 +287,38 @@ mod tests {
             entries.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
             vec!["c", "b"]
         );
+    }
+
+    #[test]
+    fn record_redacts_credential_literals_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut secret = entry("a", "c1");
+        secret.sql = "CREATE USER 'app'@'%' IDENTIFIED BY 's3cret'".to_string();
+        secret.error = Some("Error 1064 near 'IDENTIFIED BY 's3cret'' at line 1".to_string());
+        record_at(&path, 10, secret).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("s3cret"));
+        let entries = load_file(&path).unwrap();
+        assert_eq!(entries[0].sql, "CREATE USER 'app'@'%' IDENTIFIED BY '***'");
+        let error = entries[0].error.as_deref().unwrap();
+        assert!(!error.contains("s3cret"));
+        assert!(error.contains("凭据已隐藏"));
+    }
+
+    #[test]
+    fn load_scrubs_entries_written_before_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut legacy = entry("a", "c1");
+        legacy.sql = "ALTER ROLE app PASSWORD 's3cret'".to_string();
+        // Bypass save_file to simulate a file written by an older version.
+        fs::write(&path, serde_json::to_string_pretty(&[legacy]).unwrap()).unwrap();
+
+        let entries = load_scrubbed(&path).unwrap();
+        assert_eq!(entries[0].sql, "ALTER ROLE app PASSWORD '***'");
+        assert!(!fs::read_to_string(&path).unwrap().contains("s3cret"));
     }
 
     #[test]

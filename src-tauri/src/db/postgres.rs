@@ -105,11 +105,12 @@ impl PostgresDriver {
         tunnel: Option<SshTunnel>,
     ) -> Result<Self, String> {
         let ssl_mode = match config.ssl_mode.as_str() {
+            "" | "disabled" => PgSslMode::Disable,
             "preferred" => PgSslMode::Prefer,
             "required" => PgSslMode::Require,
             "verify-ca" => PgSslMode::VerifyCa,
             "verify-full" => PgSslMode::VerifyFull,
-            _ => PgSslMode::Disable,
+            other => return Err(format!("不支持的 SSL 模式: {other}")),
         };
         let needs_ca = matches!(config.ssl_mode.as_str(), "verify-ca" | "verify-full");
         if needs_ca && config.ssl_ca_path.trim().is_empty() {
@@ -155,8 +156,21 @@ impl PostgresDriver {
                 .ssl_client_key(client_key);
         }
 
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
+        let mut pool_options = PgPoolOptions::new().max_connections(5);
+        if config.read_only {
+            // The command layer already rejects writes; PostgreSQL can also
+            // make every new session default to read-only transactions.
+            // Best-effort for compatible kernels that ignore the statement.
+            pool_options = pool_options.after_connect(|connection, _| {
+                Box::pin(async move {
+                    let _ = sqlx::query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                        .execute(&mut *connection)
+                        .await;
+                    Ok::<(), sqlx::Error>(())
+                })
+            });
+        }
+        let pool = pool_options
             .connect_with(options)
             .await
             .map_err(|error| {

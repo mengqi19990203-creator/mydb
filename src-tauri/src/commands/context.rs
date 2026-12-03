@@ -46,7 +46,9 @@ pub(crate) async fn isolated_driver_for(
             if database_override.is_some() || schema_override.is_some() {
                 return Err("SQLite 不支持切换目标数据库 / 模式".to_string());
             }
-            Ok(Arc::new(SqliteDriver::connect(&config.file).await?))
+            Ok(Arc::new(
+                SqliteDriver::connect_with_read_only(&config.file, config.read_only).await?,
+            ))
         }
         "mysql" => {
             if let Some(database) = database_override {

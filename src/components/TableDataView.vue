@@ -49,6 +49,7 @@ import {
 } from "../lib/clipboard";
 import {
   guardFormulaText,
+  guardedClipboardText,
   loadCsvFormulaGuard,
 } from "../lib/csv-safety";
 import {
@@ -978,7 +979,9 @@ async function copyDetailValue(index: number) {
   const field = detailFields.value[index];
   if (!field) return;
   try {
-    await writeClipboard(formatCell(field.value));
+    await writeClipboard(
+      guardedClipboardText(formatCell(field.value), field.value),
+    );
     showMessage(`已复制 ${field.name}`);
   } catch (reason) {
     error.value = `复制失败: ${reason}`;
@@ -1938,7 +1941,7 @@ function closeValueViewer() {
 async function copyCellValue() {
   const value = menuValue();
   try {
-    await writeClipboard(formatCell(value));
+    await writeClipboard(guardedClipboardText(formatCell(value), value));
     showMessage("已复制单元格");
   } catch (reason) {
     error.value = `复制失败: ${reason}`;
@@ -1950,8 +1953,9 @@ async function copyDisplayCellValue() {
   if (!cellMenu.value) return;
   const value = menuValue();
   const colIndex = cellMenu.value.colIndex;
+  const text = displayCellText(value, colIndex);
   try {
-    await writeClipboard(displayCellText(value, colIndex));
+    await writeClipboard(guardedClipboardText(text, text));
     showMessage("已复制显示值（原始值仍保留在数据库和导出中）");
   } catch (reason) {
     error.value = `复制失败: ${reason}`;
@@ -1963,9 +1967,14 @@ async function copyRowValues() {
   if (!cellMenu.value) return;
   const row = displayRows.value[cellMenu.value.rowIndex]?.values;
   if (!row) return;
+  const formulaGuard = loadCsvFormulaGuard();
   try {
     await writeClipboard(
-      visibleIndices.value.map((index) => formatCell(row[index])).join("\t"),
+      visibleIndices.value
+        .map((index) =>
+          guardFormulaText(formatCell(row[index]), row[index], formulaGuard),
+        )
+        .join("\t"),
     );
     showMessage("已复制整行");
   } catch (reason) {
@@ -3216,10 +3225,19 @@ async function copySelectedRows(as: "tsv" | "json") {
   if (!selected.length) return;
   try {
     if (as === "tsv") {
-      const header = visibleColumnNames.value.join("\t");
+      const formulaGuard = loadCsvFormulaGuard();
+      const header = visibleColumnNames.value
+        .map((name) => guardFormulaText(name, name, formulaGuard))
+        .join("\t");
       const lines = selected.map((row) =>
         visibleIndices.value
-          .map((index) => formatCell(row.values[index]))
+          .map((index) =>
+            guardFormulaText(
+              formatCell(row.values[index]),
+              row.values[index],
+              formulaGuard,
+            ),
+          )
           .join("\t"),
       );
       await writeClipboard([header, ...lines].join("\n"));

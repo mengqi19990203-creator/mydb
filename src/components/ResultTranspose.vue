@@ -2,6 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import { writeClipboard } from "../lib/clipboard";
+import {
+  guardFormulaText,
+  guardedClipboardText,
+  loadCsvFormulaGuard,
+} from "../lib/csv-safety";
 import { formatGridCell } from "../lib/grid-search";
 import {
   formatColumnKeys,
@@ -96,6 +101,16 @@ function closeMenu() {
   menu.value = null;
 }
 
+/** 转置表复制时统一套用公式防注入，单元格与显示值都走同一规则。 */
+function guardedCell(
+  rowIndex: number,
+  columnIndex: number,
+  formulaGuard: boolean,
+): string {
+  const cellValue = value(rowIndex, columnIndex);
+  return guardFormulaText(formatGridCell(cellValue), cellValue, formulaGuard);
+}
+
 async function copyValue() {
   const current = menu.value;
   closeMenu();
@@ -104,9 +119,10 @@ async function copyValue() {
   }
   const column = columns.value[current.columnIndex];
   if (!column) return;
+  const cellValue = value(current.rowIndex, column.index);
   try {
     await writeClipboard(
-      formatGridCell(value(current.rowIndex, column.index)),
+      guardedClipboardText(formatGridCell(cellValue), cellValue),
     );
     showToast("已复制值");
   } catch (reason) {
@@ -120,8 +136,9 @@ async function copyDisplayValue() {
   if (!current || current.rowIndex === null || current.columnIndex === null) return;
   const column = columns.value[current.columnIndex];
   if (!column) return;
+  const text = displayValue(current.rowIndex, column.index);
   try {
-    await writeClipboard(displayValue(current.rowIndex, column.index));
+    await writeClipboard(guardedClipboardText(text, text));
     showToast("已复制显示值");
   } catch (reason) {
     showToast(`复制失败：${reason}`);
@@ -134,8 +151,9 @@ async function copyRow() {
   if (!current || current.columnIndex === null) return;
   const column = columns.value[current.columnIndex];
   if (!column) return;
+  const formulaGuard = loadCsvFormulaGuard();
   const text = rows.value
-    .map((_, rowIndex) => formatGridCell(value(rowIndex, column.index)))
+    .map((_, rowIndex) => guardedCell(rowIndex, column.index, formulaGuard))
     .join("\t");
   try {
     await writeClipboard(text);
@@ -150,13 +168,14 @@ async function copyAll() {
     "字段",
     ...rows.value.map((_, index) => `行 ${index + 1}`),
   ];
+  const formulaGuard = loadCsvFormulaGuard();
   const lines = [header.join("\t")];
   for (const column of columns.value) {
     lines.push(
       [
-        column.name,
+        guardFormulaText(column.name, column.name, formulaGuard),
         ...rows.value.map((_, rowIndex) =>
-          formatGridCell(value(rowIndex, column.index)),
+          guardedCell(rowIndex, column.index, formulaGuard),
         ),
       ].join("\t"),
     );

@@ -1,3 +1,5 @@
+import { secureGetItem, secureSetItem } from "./secure-storage";
+
 export const MONGO_CONSOLE_DRAFT_KEY = "mydb.mongoConsoleDraft.v1";
 export const MONGO_CONSOLE_MAX_BYTES = 100 * 1024;
 export const MONGO_CONSOLE_MAX_STATEMENTS = 20;
@@ -181,7 +183,7 @@ interface StoredDraft {
 function readDrafts(): StoredDraft {
   if (typeof window === "undefined") return { version: 1, entries: {} };
   try {
-    const raw = window.localStorage.getItem(MONGO_CONSOLE_DRAFT_KEY);
+    const raw = secureGetItem(MONGO_CONSOLE_DRAFT_KEY);
     if (!raw) return { version: 1, entries: {} };
     const parsed = JSON.parse(raw) as Partial<StoredDraft>;
     if (!parsed || parsed.version !== 1 || !parsed.entries) {
@@ -226,14 +228,13 @@ export function saveMongoConsoleDraft(
     if (trimmed.trim()) {
       entries.push([connectionId, { text: trimmed, updatedAt: Date.now() }]);
     }
-    window.localStorage.setItem(
+    return secureSetItem(
       MONGO_CONSOLE_DRAFT_KEY,
       JSON.stringify({
         version: 1,
         entries: Object.fromEntries(entries),
       }),
     );
-    return true;
   } catch {
     return false;
   }
@@ -244,10 +245,7 @@ export function clearMongoConsoleDraft(connectionId: string): void {
   try {
     const drafts = readDrafts();
     delete drafts.entries[connectionId];
-    window.localStorage.setItem(
-      MONGO_CONSOLE_DRAFT_KEY,
-      JSON.stringify(drafts),
-    );
+    secureSetItem(MONGO_CONSOLE_DRAFT_KEY, JSON.stringify(drafts));
   } catch {
     // Draft persistence is best effort.
   }

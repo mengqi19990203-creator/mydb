@@ -32,6 +32,14 @@
       "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 ws://127.0.0.1:1420; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMzNDg3OUQ2RUQzRkFFMjYKUldRbXJqL3QxbmxJTS9kQlBYSVF4ZURxdEhSclFBZ2lnNVR5L3FJVzVnTk9nZlVEOUhrM2IwZEYK",
+      "endpoints": [
+        "https://github.com/mengqi19990203-creator/mydb/releases/latest/download/latest.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

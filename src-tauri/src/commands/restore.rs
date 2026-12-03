@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -907,8 +907,36 @@ struct DumpManifest {
     collections: Vec<DumpCollection>,
 }
 
+/// Opens a file for reading without following a symbolic link on Unix.
+/// MongoDB backup manifests and collection files come from content the app
+/// imports, not from individual file-dialog selections, so a planted symlink
+/// must not be able to redirect the reader to another local file (also closes
+/// the check-then-open window left by `symlink_metadata`).
+#[cfg(unix)]
+fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "不是普通文件",
+        ));
+    }
+    File::open(path)
+}
+
 fn read_dump_manifest(directory: &Path) -> Result<DumpManifest, String> {
-    let raw = fs::read_to_string(directory.join("manifest.json"))
+    let mut raw = String::new();
+    open_read_nofollow(&directory.join("manifest.json"))
+        .and_then(|mut file| file.read_to_string(&mut raw))
         .map_err(|error| format!("读取 MongoDB 备份清单失败: {error}"))?;
     let manifest: DumpManifest =
         serde_json::from_str(&raw).map_err(|error| format!("解析 MongoDB 备份清单失败: {error}"))?;
@@ -928,11 +956,23 @@ fn read_dump_manifest(directory: &Path) -> Result<DumpManifest, String> {
         if collection.file.contains(['/', '\\']) || collection.file.contains("..") {
             return Err("MongoDB 备份清单包含非法文件名".to_string());
         }
-        if !directory.join(&collection.file).is_file() {
-            return Err(format!(
-                "MongoDB 备份缺少集合 {} 的数据文件",
-                collection.name
-            ));
+        // symlink_metadata does not follow links: a backup downloaded from an
+        // untrusted source must not be able to point the restore reader at an
+        // arbitrary local file.
+        match fs::symlink_metadata(directory.join(&collection.file)) {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "MongoDB 备份文件 {} 不是普通文件",
+                    collection.file
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "MongoDB 备份缺少集合 {} 的数据文件",
+                    collection.name
+                ));
+            }
         }
     }
     Ok(manifest)
@@ -1035,8 +1075,14 @@ pub async fn dump_mongo_database(
 
         let file_name = format!("collection-{position:04}.jsonl");
         let file_path = directory.join(&file_name);
+        // create_new refuses to follow a pre-planted symlink: the backup
+        // directory is required to be empty, so a fresh file always works.
         let mut writer = BufWriter::new(
-            File::create(&file_path).map_err(|error| format!("创建 {} 失败: {error}", file_path.display()))?,
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file_path)
+                .map_err(|error| format!("创建 {} 失败: {error}", file_path.display()))?,
         );
         let mut written = 0u64;
         let mut cursor = collection
@@ -1108,8 +1154,19 @@ pub async fn dump_mongo_database(
     let raw = serde_json::to_string_pretty(&manifest)
         .map_err(|error| format!("序列化 MongoDB 备份清单失败: {error}"))?;
     let manifest_path = directory.join("manifest.json");
-    let temp = directory.join("manifest.json.tmp");
-    fs::write(&temp, raw).map_err(|error| format!("写入 MongoDB 备份清单失败: {error}"))?;
+    let temp = directory.join(format!(
+        "manifest.json.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| format!("写入 MongoDB 备份清单失败: {error}"))?;
+        file.write_all(raw.as_bytes())
+            .map_err(|error| format!("写入 MongoDB 备份清单失败: {error}"))?;
+    }
     fs::rename(&temp, &manifest_path)
         .map_err(|error| format!("保存 MongoDB 备份清单失败: {error}"))?;
 
@@ -1216,7 +1273,7 @@ async fn run_mongo_restore(
 
         let file_path = directory.join(&collection_info.file);
         let reader = BufReader::new(
-            File::open(&file_path)
+            open_read_nofollow(&file_path)
                 .map_err(|error| format!("打开 {} 失败: {error}", file_path.display()))?,
         );
         let mut batch: Vec<Document> = Vec::new();
@@ -1438,6 +1495,33 @@ mod tests {
             "collections": [{
                 "name": "users",
                 "file": "../users.jsonl",
+                "documents": 1,
+            }],
+        });
+        fs::write(
+            dir.path().join("manifest.json"),
+            serde_json::to_string(&manifest).expect("json"),
+        )
+        .expect("write");
+        assert!(read_dump_manifest(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dump_manifest_rejects_symlinked_data_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let outside = tempfile::NamedTempFile::new().expect("outside");
+        fs::write(outside.path(), "{}\n").expect("seed");
+        symlink(outside.path(), dir.path().join("collection-0000.jsonl")).expect("symlink");
+        let manifest = serde_json::json!({
+            "format": DUMP_FORMAT,
+            "version": 1,
+            "database": "app",
+            "collections": [{
+                "name": "users",
+                "file": "collection-0000.jsonl",
                 "documents": 1,
             }],
         });

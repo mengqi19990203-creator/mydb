@@ -1,3 +1,5 @@
+import { secureGetItem, secureSetItem } from "./secure-storage";
+
 export type SnippetDriver = "any" | "mysql" | "postgres" | "sqlite";
 
 export interface SqlSnippet {
@@ -140,7 +142,7 @@ function normalizeSnippet(raw: unknown): SqlSnippet | null {
 
 export function loadUserSnippets(): SqlSnippet[] {
   try {
-    const raw = window.localStorage.getItem(SNIPPETS_STORAGE_KEY);
+    const raw = secureGetItem(SNIPPETS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as SnippetsFile;
     if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.snippets)) {
@@ -159,7 +161,7 @@ export function saveUserSnippets(snippets: SqlSnippet[]): void {
     version: 1,
     snippets: snippets.filter((snippet) => !snippet.builtin).slice(0, SNIPPET_LIMIT),
   };
-  window.localStorage.setItem(SNIPPETS_STORAGE_KEY, JSON.stringify(file));
+  secureSetItem(SNIPPETS_STORAGE_KEY, JSON.stringify(file));
 }
 
 export function allSnippets(userSnippets: SqlSnippet[]): SqlSnippet[] {

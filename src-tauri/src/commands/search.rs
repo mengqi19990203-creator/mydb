@@ -25,8 +25,30 @@ fn cell(result: &QueryResult, row: usize, column: usize) -> String {
         .unwrap_or_default()
 }
 
+/// Escape a search term for a single-quoted SQL literal and a LIKE pattern.
+/// MySQL treats backslash as an escape character by default, so a raw `\'`
+/// would terminate the literal early and let the rest of the term become SQL;
+/// doubling backslashes first keeps the term inside the string. PostgreSQL is
+/// safe with default settings but is escaped the same way for servers running
+/// with `standard_conforming_strings = off`.
 fn escape(pattern: &str) -> String {
-    pattern.replace('\'', "''")
+    pattern
+        .replace('\0', "")
+        .replace('\\', "\\\\")
+        .replace('\'', "''")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn escapes_quotes_and_backslashes() {
+        assert_eq!(escape("users"), "users");
+        assert_eq!(escape("o'brien"), "o''brien");
+        assert_eq!(escape("\\' OR 1=1 -- "), "\\\\'' OR 1=1 -- ");
+        assert_eq!(escape("a\0b"), "ab");
+    }
 }
 
 #[tauri::command]

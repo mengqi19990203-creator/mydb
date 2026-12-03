@@ -1,5 +1,5 @@
 use super::connections::{connection_read_only, ensure_writable};
-use super::mongo::{client_for, document_to_json, parse_pipeline};
+use super::mongo::{client_for, document_to_json, parse_pipeline, pipeline_from_stages};
 use super::AppState;
 use crate::models::{
     MongoConsoleConfirmation, MongoConsoleOutcome, MongoConsoleResponse,
@@ -868,10 +868,18 @@ fn parse_diagnostic_command(
                 .first()
                 .and_then(Value::as_array)
                 .ok_or_else(|| ParseFailure::new(0, line, "db.aggregate() 需要一个管道数组"))?;
-            let pipeline = super::mongo::json_to_bson(&Value::Array(pipeline.clone()))
+            // Reuse the shared pipeline validation so `$out` / `$merge` cannot
+            // hide a write behind the database-level aggregate command.
+            let pipeline = pipeline_from_stages(pipeline)
                 .map_err(|error| ParseFailure::new(0, line, error))?;
             (
-                doc! { "aggregate": 1, "pipeline": pipeline, "cursor": doc! {} },
+                doc! {
+                    "aggregate": 1,
+                    "pipeline": Bson::Array(
+                        pipeline.into_iter().map(Bson::Document).collect(),
+                    ),
+                    "cursor": doc! {},
+                },
                 false,
                 path,
             )
@@ -1323,6 +1331,42 @@ fn is_write_method(method: &str) -> bool {
             | "findOneAndReplace"
             | "findOneAndDelete"
     )
+}
+
+/// Whether a raw command document is safe on a read-only connection. MongoDB
+/// commands are not limited to the collection CRUD methods above: `runCommand`
+/// / `adminCommand` can issue `dropDatabase`, `createUser`, `renameCollection`
+/// or an `aggregate` with `$out` / `$merge`. Read-only mode must allow known
+/// read-only diagnostics and reject everything else (fail closed) rather than
+/// trying to enumerate writes.
+fn raw_command_is_read_only(command: &Document) -> bool {
+    let Some((name, value)) = command.iter().next() else {
+        return false;
+    };
+    match name.as_str() {
+        "ping" | "hello" | "isMaster" | "buildInfo" | "serverStatus" | "hostInfo"
+        | "dbStats" | "collStats" | "listDatabases" | "listCollections" | "listIndexes"
+        | "count" | "distinct" | "usersInfo" | "rolesInfo" | "connectionStatus"
+        | "getParameter" | "replSetGetStatus" | "replSetGetConfig" | "listCommands"
+        | "getCmdLineOpts" | "currentOp" | "listShards" | "balancerStatus"
+        | "shardingState" | "connPoolStats" | "whatsmyuri" | "getLog"
+        | "getDefaultRWConcern" => true,
+        // `db.getProfilingStatus()` sends `profile: -1`; setting another
+        // profiling level changes server state.
+        "profile" => matches!(value.as_i32(), Some(-1)) || matches!(value.as_i64(), Some(-1)),
+        "aggregate" => !pipeline_has_out_or_merge(command),
+        _ => false,
+    }
+}
+
+fn pipeline_has_out_or_merge(command: &Document) -> bool {
+    let Some(Bson::Array(stages)) = command.get("pipeline") else {
+        return false;
+    };
+    stages.iter().any(|stage| match stage {
+        Bson::Document(stage) => stage.keys().any(|key| key == "$out" || key == "$merge"),
+        _ => false,
+    })
 }
 
 fn call_parts(command: &ParsedCommand) -> Option<(&str, &str, &[Value])> {
@@ -2000,10 +2044,10 @@ pub async fn mongo_console_execute(
     }
     let read_only = connection_read_only(&app, &connection_id)?;
     if read_only {
-        if let Some(command) = commands.iter().find(|command| {
-            call_parts(command)
-                .map(|(_, method, _)| is_write_method(method))
-                .unwrap_or(false)
+        if let Some(command) = commands.iter().find(|command| match &command.kind {
+            CommandKind::RawCommand { command, .. } => !raw_command_is_read_only(command),
+            CommandKind::Call { method, .. } => is_write_method(method),
+            _ => false,
         }) {
             return Ok(MongoConsoleResponse {
                 outcomes: Vec::new(),
@@ -2142,6 +2186,14 @@ pub async fn mongo_console_execute(
 mod tests {
     use super::*;
 
+    fn aggregate_command(stage: Document) -> Document {
+        doc! {
+            "aggregate": 1,
+            "pipeline": Bson::Array(vec![Bson::Document(stage)]),
+            "cursor": doc! {},
+        }
+    }
+
     #[test]
     fn splits_respects_strings_comments_and_line_commands() {
         let script = "use app;\n// comment; still\n db.users.find({\"name\":\"a;b\"});\nshow collections";
@@ -2164,6 +2216,44 @@ mod tests {
         assert!(matches!(commands[1].kind, CommandKind::RawCommand { admin: false, .. }));
         assert!(matches!(commands[2].kind, CommandKind::RawCommand { admin: true, .. }));
         assert!(matches!(commands[3].kind, CommandKind::RawCommand { admin: true, .. }));
+    }
+
+    #[test]
+    fn read_only_gate_rejects_arbitrary_commands_but_allows_diagnostics() {
+        // Read-only diagnostics synthesized by the console and common probes.
+        for command in [
+            doc! { "ping": 1 },
+            doc! { "serverStatus": 1 },
+            doc! { "dbStats": 1 },
+            doc! { "listDatabases": 1 },
+            doc! { "currentOp": 1 },
+            doc! { "profile": -1 },
+            aggregate_command(doc! { "$currentOp": 1 }),
+        ] {
+            assert!(raw_command_is_read_only(&command), "{command:?}");
+        }
+        // Writes and state changes must not pass the read-only gate.
+        for command in [
+            doc! { "dropDatabase": 1 },
+            doc! { "renameCollection": "a.b", "to": "a.c" },
+            doc! { "createUser": "attacker", "pwd": "x", "roles": [] },
+            doc! { "profile": 0 },
+            aggregate_command(doc! { "$out": "archive" }),
+            aggregate_command(doc! { "$merge": "archive" }),
+        ] {
+            assert!(!raw_command_is_read_only(&command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn database_aggregate_rejects_out_and_merge() {
+        for script in [
+            "db.aggregate([{\"$out\":\"archive\"}])",
+            "db.aggregate([{\"$merge\":\"archive\"}])",
+        ] {
+            let error = parse_script(script, "app").unwrap_err();
+            assert!(error.message.contains("$out"), "{:?}", error.message);
+        }
     }
 
     #[test]

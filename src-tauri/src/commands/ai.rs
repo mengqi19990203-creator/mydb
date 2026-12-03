@@ -65,6 +65,70 @@ fn normalized_base_url(base_url: &str) -> String {
     base_url.trim().trim_end_matches('/').to_string()
 }
 
+/// Keeps API keys and database context off plaintext public networks. HTTPS is
+/// always allowed; HTTP is only accepted for loopback / RFC 1918 / IPv6 ULA
+/// endpoints, which covers local Ollama and self-hosted LAN gateways.
+fn validate_base_url(base_url: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(base_url).map_err(|_| {
+        "Base URL 必须是完整的 http(s) 地址，例如 https://api.example.com/v1".to_string()
+    })?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_local_or_private_host(url.host_str().unwrap_or_default()) => Ok(()),
+        "http" => Err(
+            "为避免 API Key、SQL 与数据库上下文在公网明文传输，HTTP Base URL 只允许本机或内网地址（localhost、127.0.0.1、10./172.16./192.168. 等）；公网端点请改用 HTTPS"
+                .to_string(),
+        ),
+        scheme => Err(format!("不支持的 Base URL 协议: {scheme}")),
+    }
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
+/// HTTP client shared by the AI commands. Redirects are only followed while
+/// they stay on the exact origin (scheme, host and port) of the original
+/// request, so a 30x response can neither downgrade an HTTPS endpoint to
+/// plaintext HTTP nor forward the API key and SQL to another host.
+fn http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_seconds))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let Some(original) = attempt.previous().first() else {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "AI 端点返回了无法校验的跳转",
+                ));
+            };
+            if redirect_allowed(original, attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "AI 端点不允许跨域或降级跳转",
+                ))
+            }
+        }))
+        .build()
+        .map_err(|error| format!("创建 AI 请求失败：{error}"))
+}
+
+fn redirect_allowed(original: &reqwest::Url, next: &reqwest::Url) -> bool {
+    original.scheme() == next.scheme()
+        && original.host_str() == next.host_str()
+        && original.port_or_known_default() == next.port_or_known_default()
+}
+
 /// API keys are scoped by provider and Base URL so switching providers no
 /// longer reuses another service's key. The URL is hashed to keep the keychain
 /// account short and avoid storing the endpoint verbatim in its name.
@@ -242,6 +306,7 @@ pub async fn ai_save_api_key(
         keychain::delete(KEYCHAIN_ID, &kind);
         Ok(())
     } else {
+        validate_base_url(&base_url)?;
         keychain::store(KEYCHAIN_ID, &kind, key)
     }
 }
@@ -272,6 +337,7 @@ pub async fn ai_chat(
     if base_url.is_empty() {
         return Err(format!("请先配置 {} 的 Base URL", provider_name(&provider)));
     }
+    validate_base_url(base_url)?;
     if model.is_empty() {
         return Err(format!("请先配置 {} 的模型名称", provider_name(&provider)));
     }
@@ -326,10 +392,7 @@ async fn chat_with_key(
         all
     };
     let url = endpoint(&provider, base_url);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_seconds))
-        .build()
-        .map_err(|error| format!("创建 AI 请求失败：{error}"))?;
+    let client = http_client(timeout_seconds)?;
 
     let request = if provider == "anthropic" {
         client
@@ -500,6 +563,7 @@ pub async fn ai_chat_stream(
     if base_url.is_empty() {
         return Err(format!("请先配置 {} 的 Base URL", provider_name(&provider)));
     }
+    validate_base_url(&base_url)?;
     if model.is_empty() {
         return Err(format!("请先配置 {} 的模型名称", provider_name(&provider)));
     }
@@ -526,10 +590,7 @@ pub async fn ai_chat_stream(
         all
     };
     let url = endpoint(&provider, &base_url);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout))
-        .build()
-        .map_err(|error| format!("创建 AI 请求失败：{error}"))?;
+    let client = http_client(timeout)?;
     let request = if provider == "anthropic" {
         client
             .post(&url)
@@ -771,6 +832,7 @@ pub async fn ai_list_models(
     if base_url.is_empty() {
         return Err(format!("请先配置 {} 的 Base URL", provider_name(&provider)));
     }
+    validate_base_url(base_url)?;
     let api_key = load_api_key(&provider, base_url)?.unwrap_or_default();
     if provider != "ollama" && api_key.is_empty() {
         return Err(format!(
@@ -779,10 +841,7 @@ pub async fn ai_list_models(
         ));
     }
     let url = models_endpoint(&provider, base_url);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|error| format!("创建模型列表请求失败：{error}"))?;
+    let client = http_client(20)?;
     let request = if provider == "anthropic" {
         client
             .get(&url)
@@ -895,6 +954,71 @@ mod tests {
             models_endpoint("openai", "https://api.openai.com/v1/"),
             "https://api.openai.com/v1/models"
         );
+    }
+
+    #[test]
+    fn rejects_plaintext_http_outside_local_and_private_networks() {
+        for allowed in [
+            "https://api.deepseek.com/v1",
+            "https://api.anthropic.com",
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:8000/v1",
+            "http://ollama.localhost:11434/v1",
+            "http://[::1]:8000",
+            "http://192.168.1.20:8000/v1",
+            "http://10.0.0.5:8000",
+            "http://172.16.4.9:8000",
+            "http://[fd00::1]:8000/v1",
+        ] {
+            assert!(
+                validate_base_url(allowed).is_ok(),
+                "{allowed} should be allowed"
+            );
+        }
+        for rejected in [
+            "http://api.example.com/v1",
+            "http://203.0.113.10:8000",
+            "http://[2001:db8::1]:8000",
+            "ftp://example.com",
+            "api.example.com/v1",
+            "",
+        ] {
+            assert!(
+                validate_base_url(rejected).is_err(),
+                "{rejected} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn redirects_must_stay_on_the_original_origin() {
+        let base = reqwest::Url::parse("https://api.example.com/v1/chat").unwrap();
+        for allowed in [
+            "https://api.example.com/v2/chat",
+            "https://api.example.com/v1/chat/",
+        ] {
+            assert!(
+                redirect_allowed(&base, &reqwest::Url::parse(allowed).unwrap()),
+                "{allowed} should be followed"
+            );
+        }
+        for rejected in [
+            // HTTPS -> HTTP downgrade would put the key and SQL on the wire in plaintext.
+            "http://api.example.com/v1/chat",
+            // A different host or port must not receive the API key.
+            "https://evil.example/v1/chat",
+            "https://api.example.com:8443/v1/chat",
+        ] {
+            assert!(
+                !redirect_allowed(&base, &reqwest::Url::parse(rejected).unwrap()),
+                "{rejected} should stop the redirect"
+            );
+        }
+        let local = reqwest::Url::parse("http://127.0.0.1:11434/api/chat").unwrap();
+        assert!(redirect_allowed(
+            &local,
+            &reqwest::Url::parse("http://127.0.0.1:11434/api/generate").unwrap()
+        ));
     }
 
     #[test]

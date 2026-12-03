@@ -86,6 +86,29 @@ export async function writeClipboardHtml(
   await writeClipboard(text);
 }
 
+let clearTimer: number | undefined;
+
+/**
+ * 含密码的剪贴板内容只保留一段时间：到时若剪贴板仍是这段文本就清空；
+ * 用户期间复制了别的内容时不覆盖。
+ */
+export function scheduleClipboardClear(text: string, seconds = 60): void {
+  if (!text) return;
+  if (clearTimer !== undefined) window.clearTimeout(clearTimer);
+  clearTimer = window.setTimeout(() => {
+    clearTimer = undefined;
+    void (async () => {
+      try {
+        if (await readClipboard() === text) {
+          await writeClipboard("");
+        }
+      } catch {
+        // 读取或清空失败时静默放弃，不影响用户操作。
+      }
+    })();
+  }, Math.max(1, seconds) * 1000);
+}
+
 export async function readClipboard(): Promise<string> {
   if (isTauri()) {
     try {

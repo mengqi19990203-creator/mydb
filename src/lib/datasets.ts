@@ -1,3 +1,5 @@
+import { guardFormulaText, loadCsvFormulaGuard } from "./csv-safety";
+import { secureGetItem, secureRemoveItem, secureSetItem } from "./secure-storage";
 import type { Driver, QueryResult } from "./types";
 
 export interface DatasetSource {
@@ -40,11 +42,11 @@ interface StoredDatasets {
 
 function readStored(): SavedDataset[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = secureGetItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as Partial<StoredDatasets>;
     if (parsed.version !== STORAGE_VERSION || !Array.isArray(parsed.datasets)) {
-      localStorage.removeItem(STORAGE_KEY);
+      secureRemoveItem(STORAGE_KEY);
       return [];
     }
     return parsed.datasets.filter(
@@ -56,18 +58,14 @@ function readStored(): SavedDataset[] {
         Array.isArray(dataset.rows),
     );
   } catch {
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // Ignore storage failures.
-    }
+    secureRemoveItem(STORAGE_KEY);
     return [];
   }
 }
 
 function writeStored(datasets: SavedDataset[]): void {
   try {
-    localStorage.setItem(
+    secureSetItem(
       STORAGE_KEY,
       JSON.stringify({ version: STORAGE_VERSION, datasets }),
     );
@@ -148,11 +146,16 @@ function cellText(value: unknown): string {
 
 export function datasetHtml(dataset: SavedDataset): string {
   const generated = new Date().toLocaleString("zh-CN", { hour12: false });
+  // The report can be imported into Excel / Numbers as an HTML table, which
+  // parses cell text as formulas. Use the same guard as CSV export.
+  const formulaGuard = loadCsvFormulaGuard();
+  const cell = (value: unknown) =>
+    escapeHtml(guardFormulaText(cellText(value), value, formulaGuard));
   const rows = dataset.rows
     .map(
       (row) =>
         `<tr>${dataset.columns
-          .map((_, index) => `<td>${escapeHtml(cellText(row[index]))}</td>`)
+          .map((_, index) => `<td>${cell(row[index])}</td>`)
           .join("")}</tr>`,
     )
     .join("\n");
@@ -181,7 +184,7 @@ export function datasetHtml(dataset: SavedDataset): string {
 <div class="sql">${escapeHtml(dataset.sql)}</div>
 <p class="meta">快照 ${dataset.rows.length} 行 · 原始结果 ${dataset.rowCount} 行${dataset.truncated ? " · 已截断" : ""}</p>
 <table>
-<thead><tr>${dataset.columns.map((column) => `<th>${escapeHtml(column)}</th>`).join("")}</tr></thead>
+<thead><tr>${dataset.columns.map((column) => `<th>${escapeHtml(guardFormulaText(column, column, formulaGuard))}</th>`).join("")}</tr></thead>
 <tbody>${rows}</tbody>
 </table>
 <p class="note">这是 mydb 保存的数据快照报表，不代表数据库当前状态；如需最新数据，请打开数据集 SQL 重新执行。</p>

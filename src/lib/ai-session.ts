@@ -1,3 +1,5 @@
+import { secureGetItem, secureSetItem } from "./secure-storage";
+
 export interface AiChatTurn {
   role: "user" | "assistant";
   content: string;
@@ -24,9 +26,17 @@ function validTurn(value: unknown): AiChatTurn | null {
   return { role: turn.role, content: turn.content };
 }
 
+let loaded = false;
+
+function ensureLoaded(): void {
+  if (loaded) return;
+  loaded = true;
+  loadStored();
+}
+
 function loadStored(): void {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = secureGetItem(STORAGE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw) as {
       version?: number;
@@ -62,7 +72,7 @@ function persist(): void {
       }))
       .sort((left, right) => right.updatedAt - left.updatedAt)
       .slice(0, MAX_SESSIONS);
-    window.localStorage.setItem(
+    secureSetItem(
       STORAGE_KEY,
       JSON.stringify({ version: 1, sessions: items }),
     );
@@ -71,13 +81,13 @@ function persist(): void {
   }
 }
 
-loadStored();
-
 export function loadAiSession(key: string): AiChatTurn[] {
+  ensureLoaded();
   return [...(sessions.get(key) ?? [])];
 }
 
 export function saveAiSession(key: string, turns: AiChatTurn[]): void {
+  ensureLoaded();
   const trimmed = turns
     .filter((turn) => turn.content.trim())
     .map((turn) => ({
@@ -96,6 +106,7 @@ export function saveAiSession(key: string, turns: AiChatTurn[]): void {
 }
 
 export function clearAiSession(key: string): void {
+  ensureLoaded();
   sessions.delete(key);
   updatedAt.delete(key);
   persist();

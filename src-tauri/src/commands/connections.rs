@@ -502,7 +502,7 @@ pub async fn connection_info(
     state: State<'_, AppState>,
     id: String,
     format: ConnectionInfoFormat,
-    _include_password: Option<bool>,
+    include_password: Option<bool>,
 ) -> Result<String, String> {
     let connections = storage::load_connections(&app)?;
     let config = connections
@@ -511,6 +511,9 @@ pub async fn connection_info(
         .cloned()
         .ok_or_else(|| format!("连接不存在: {id}"))?;
 
+    if matches!(format, ConnectionInfoFormat::UrlWithPassword) && include_password != Some(true) {
+        return Err("含密码的连接信息需要显式确认".to_string());
+    }
     let with_password = matches!(format, ConnectionInfoFormat::UrlWithPassword);
     let mongo_uri_mode = config.driver == "mongodb" && config.mongo_uri_mode;
     let mongo_uri_secret = if with_password && mongo_uri_mode {
@@ -579,7 +582,17 @@ pub async fn connection_info(
         },
         ConnectionInfoFormat::Url => match config.driver.as_str() {
             "sqlite" => format!("sqlite:///{}", file.trim_start_matches('/')),
-            "redis" => format!("redis://{}:{}/{}", host, port, database),
+            "redis" => format!(
+                "{}://{}:{}/{}",
+                if redis_tls_enabled(&config) {
+                    "rediss"
+                } else {
+                    "redis"
+                },
+                host,
+                port,
+                database
+            ),
             "postgres" => format!("postgres://{}@{}:{}/{}", user, host, port, database),
             "mongodb" => {
                 let auth = if user.is_empty() {
@@ -597,7 +610,7 @@ pub async fn connection_info(
                 "sqlite" => return Err("SQLite 不支持含密码的连接信息".to_string()),
                 "redis" => format!(
                     "{}://:{}@{}:{}/{}",
-                    if config.ssl_mode == "required" {
+                    if redis_tls_enabled(&config) {
                         "rediss"
                     } else {
                         "redis"
@@ -662,7 +675,7 @@ pub async fn connection_info(
             ),
             "redis" => format!(
                 "redis-cli{} -h {} -p {} -n {}",
-                if config.ssl_mode == "required" {
+                if redis_tls_enabled(&config) {
                     " --tls"
                 } else {
                     ""
@@ -1353,7 +1366,9 @@ pub(crate) async fn driver_for(
         .clone();
 
     let driver: Arc<dyn DatabaseDriver> = match config.driver.as_str() {
-        "sqlite" => Arc::new(SqliteDriver::connect(&config.file).await?),
+        "sqlite" => Arc::new(
+            SqliteDriver::connect_with_read_only(&config.file, config.read_only).await?,
+        ),
         "mysql" => {
             let password = password_for(state, &config, "db").await?;
             let (host, port, tunnel) = connection_target(state, &config, None, None).await?;
@@ -1377,6 +1392,25 @@ pub(crate) async fn driver_for(
     Ok(driver)
 }
 
+/// MySQL / PostgreSQL TLS modes accepted by the UI. Unknown values must fail
+/// instead of silently falling back to a plaintext connection: a hand-edited
+/// or imported `connections.json` with e.g. `"ssl_mode": "require"` should be
+/// rejected, not quietly connect without TLS.
+fn redis_tls_enabled(config: &ConnectionConfig) -> bool {
+    matches!(config.ssl_mode.as_str(), "required" | "preferred")
+}
+
+fn normalize_sql_ssl_mode(value: &str) -> Result<String, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "disabled" => Ok("disabled".to_string()),
+        "preferred" => Ok("preferred".to_string()),
+        "required" => Ok("required".to_string()),
+        "verify-ca" => Ok("verify-ca".to_string()),
+        "verify-full" => Ok("verify-full".to_string()),
+        other => Err(format!("不支持的 SSL 模式: {other}")),
+    }
+}
+
 fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
     config.name = config.name.trim().to_string();
     config.driver = config.driver.trim().to_string();
@@ -1388,6 +1422,11 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
     config.database = config.database.trim().to_string();
     config.mongo_auth_source = config.mongo_auth_source.trim().to_string();
     config.mongo_uri = config.mongo_uri.trim().to_string();
+    config.environment = match config.environment.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        environment @ ("production" | "staging" | "development") => environment.to_string(),
+        other => return Err(format!("不支持的环境标记: {other}")),
+    };
     config.ssh_host = config.ssh_host.trim().to_string();
     config.ssh_username = config.ssh_username.trim().to_string();
     config.ssh_key_path = config.ssh_key_path.trim().to_string();
@@ -1460,9 +1499,7 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
             if config.port == 0 {
                 config.port = flavor::default_port("mysql", &config.flavor).unwrap_or(3306);
             }
-            if config.ssl_mode.is_empty() {
-                config.ssl_mode = "disabled".to_string();
-            }
+            config.ssl_mode = normalize_sql_ssl_mode(&config.ssl_mode)?;
         }
         "postgres" => {
             if config.host.is_empty() {
@@ -1479,9 +1516,7 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
             if config.port == 0 {
                 config.port = flavor::default_port("postgres", &config.flavor).unwrap_or(5432);
             }
-            if config.ssl_mode.is_empty() {
-                config.ssl_mode = "disabled".to_string();
-            }
+            config.ssl_mode = normalize_sql_ssl_mode(&config.ssl_mode)?;
         }
         "mongodb" => {
             if config.mongo_uri_mode {
@@ -1545,8 +1580,9 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
                 config.database = db.to_string();
             }
             config.ssl_mode = match config.ssl_mode.trim().to_ascii_lowercase().as_str() {
+                "" | "disabled" => "disabled".to_string(),
                 "required" | "preferred" => "required".to_string(),
-                _ => "disabled".to_string(),
+                other => return Err(format!("Redis 不支持的 SSL 模式: {other}")),
             };
         }
         other => return Err(format!("暂不支持的数据库类型: {other}")),
@@ -1869,5 +1905,31 @@ mod uri_tests {
         highgo.driver = "postgres".to_string();
         validate_config(&mut highgo).expect("valid");
         assert_eq!(highgo.database, "highgo");
+    }
+
+    #[test]
+    fn ssl_mode_validation_rejects_unknown_values() {
+        assert_eq!(normalize_sql_ssl_mode("").expect("empty"), "disabled");
+        assert_eq!(
+            normalize_sql_ssl_mode(" Verify-Full ").expect("normalized"),
+            "verify-full"
+        );
+        for unsupported in ["require", "true", "on", "tls"] {
+            assert!(
+                normalize_sql_ssl_mode(unsupported).is_err(),
+                "{unsupported} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_is_normalized_and_unknown_values_are_rejected() {
+        let mut config = mysql_config("mysql");
+        config.environment = " Production ".to_string();
+        validate_config(&mut config).expect("valid");
+        assert_eq!(config.environment, "production");
+
+        config.environment = "prod".to_string();
+        assert!(validate_config(&mut config).is_err());
     }
 }

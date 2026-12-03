@@ -42,9 +42,7 @@ fn keyring_delete(connection_id: &str, kind: &str) {
 #[cfg(all(target_os = "macos", debug_assertions))]
 mod dev_store {
     use std::collections::BTreeMap;
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Mutex;
@@ -85,40 +83,11 @@ mod dev_store {
     }
 
     fn save_map_at(path: &Path, map: &BTreeMap<String, String>) -> Result<(), String> {
-        let dir = path
-            .parent()
-            .ok_or_else(|| "开发版凭据路径无效".to_string())?;
-        fs::create_dir_all(dir).map_err(|error| format!("创建凭据目录失败: {error}"))?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-
-        let temp = dir.join(format!(
-            ".dev-credentials.tmp-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|error| format!("创建开发版凭据失败: {error}"))?;
-        serde_json::to_writer_pretty(&mut file, map)
-            .map_err(|error| format!("写入开发版凭据失败: {error}"))?;
-        file.flush()
-            .map_err(|error| format!("写入开发版凭据失败: {error}"))?;
-        file.sync_all()
-            .map_err(|error| format!("写入开发版凭据失败: {error}"))?;
-        let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(0o600));
-        fs::rename(&temp, &path).map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            format!("写入开发版凭据失败: {error}")
-        })?;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        Ok(())
+        let raw = serde_json::to_string_pretty(map)
+            .map_err(|error| format!("序列化开发版凭据失败: {error}"))?;
+        // Same private-directory + random-temp + create_new + rename path as
+        // the other configuration files; the file stays 0600 throughout.
+        crate::settings::write_json_atomic(path, &raw, "开发版凭据")
     }
 
     pub fn store(connection_id: &str, kind: &str, password: &str) -> Result<(), String> {
@@ -180,6 +149,7 @@ mod dev_store {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::os::unix::fs::PermissionsExt;
 
         #[test]
         fn writes_credentials_with_user_only_permissions() {

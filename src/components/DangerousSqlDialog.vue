@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{
@@ -9,6 +9,7 @@ const props = defineProps<{
   connectionName: string;
   scope: string;
   highRisk: boolean;
+  production: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -17,9 +18,17 @@ const emit = defineEmits<{
 }>();
 
 const riskAccepted = ref(false);
+const typedName = ref("");
+const requiresTypedName = computed(() => props.production);
+const typedNameMatches = computed(
+  () =>
+    props.connectionName.trim() !== "" &&
+    typedName.value.trim() === props.connectionName.trim(),
+);
 
 function reset() {
   riskAccepted.value = false;
+  typedName.value = "";
 }
 
 function cancel() {
@@ -70,9 +79,24 @@ onBeforeUnmount(() => {
       </header>
 
       <p class="dangerous-sql-warning">{{ message }}</p>
+      <p v-if="production" class="dangerous-sql-production">
+        生产环境 · {{ connectionName }}：此操作会直接作用于真实数据。
+      </p>
       <pre class="dangerous-sql-body">{{ sql.slice(0, 4000) }}{{ sql.length > 4000 ? "\n…（已截断）" : "" }}</pre>
 
-      <label v-if="highRisk" class="export-check">
+      <label v-if="requiresTypedName" class="dangerous-sql-typed">
+        <span>
+          请输入连接名 <code>{{ connectionName }}</code> 以确认执行：
+        </span>
+        <input
+          v-model="typedName"
+          autocomplete="off"
+          spellcheck="false"
+          :placeholder="connectionName"
+          autofocus
+        />
+      </label>
+      <label v-else-if="highRisk" class="export-check">
         <input v-model="riskAccepted" type="checkbox" />
         <span>我了解此操作不可恢复，并已确认连接与对象无误。</span>
       </label>
@@ -84,7 +108,9 @@ onBeforeUnmount(() => {
         <button class="button ghost" @click="cancel">取消</button>
         <button
           class="button danger"
-          :disabled="highRisk && !riskAccepted"
+          :disabled="
+            requiresTypedName ? !typedNameMatches : highRisk && !riskAccepted
+          "
           @click="emit('confirm')"
         >
           仍然执行
@@ -107,6 +133,29 @@ onBeforeUnmount(() => {
   background: var(--danger-soft);
   color: var(--danger);
   font-size: 12px;
+}
+
+.dangerous-sql-production {
+  margin: 0 20px 8px;
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dangerous-sql-typed {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 20px 10px;
+  font-size: 12px;
+}
+
+.dangerous-sql-typed code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-well);
+  color: var(--danger);
+  font-family: var(--font-mono);
 }
 
 .dangerous-sql-body {
