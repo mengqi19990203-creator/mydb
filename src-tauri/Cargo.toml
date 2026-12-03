@@ -40,7 +40,7 @@ csv = "1.4.0"
 futures-util = "0.3"
 rust_xlsxwriter = "0.104.0"
 percent-encoding = "2.3"
-calamine = { version = "0.38.0", features = ["dates"] }
+calamine = { version = "0.39.0", features = ["dates"] }
 mongodb = "3.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 tar = "0.4"
