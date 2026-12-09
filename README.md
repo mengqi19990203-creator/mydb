@@ -1,6 +1,6 @@
 # mydb
 
-轻量、跨平台的数据库客户端。当前是 **v0.15.0**：支持 SQLite / MySQL / PostgreSQL / MongoDB / Redis、SSH 隧道与 Redis TLS、MySQL 库级与 PostgreSQL 模式级对象树、统一的查询 / 表 / ER 多标签、结果固定与对比、结果剖析、表数据与结构视图、结构同步与行级数据同步、手动事务、新建表设计器、数据导入和执行历史。
+轻量、跨平台的数据库客户端。当前是 **v0.16.0**：支持 SQLite / MySQL / PostgreSQL / MongoDB / Redis、SSH 隧道与 Redis TLS、MySQL 库级与 PostgreSQL 模式级对象树、统一的查询 / 表 / ER 多标签、结果固定与对比、结果剖析、表数据与结构视图、结构同步与行级数据同步、手动事务、新建表设计器、数据导入和执行历史。
 
 技术栈参考 [DBX](https://github.com/t8y2/dbx)：**Tauri 2 + Rust + Vue 3 + TypeScript**，SQL 编辑器使用 CodeMirror 6，数据库访问使用 SQLx。
 
@@ -28,7 +28,7 @@ sha256sum -c SHA256SUMS.txt
 
 ```powershell
 # Windows PowerShell（与 SHA256SUMS.txt 中对应行的哈希对照）
-Get-FileHash .\mydb_0.15.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\mydb_0.16.0_x64-setup.exe -Algorithm SHA256
 ```
 
 只从本仓库的 Releases 页面下载安装包。安全模型、凭据处理、只读模式边界和已知限制见 [SECURITY.md](SECURITY.md)。
