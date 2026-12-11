@@ -66,8 +66,12 @@ pub(crate) fn read_script(path: &str) -> Result<(String, u64), String> {
     if path.trim().is_empty() {
         return Err("SQL 文件路径不能为空".to_string());
     }
-    let metadata =
-        std::fs::metadata(target).map_err(|error| format!("读取 SQL 文件失败: {error}"))?;
+    // Open once and bound the read: `metadata` followed by `read` by path
+    // leaves a window where the file can be swapped for a larger one.
+    let file = std::fs::File::open(target).map_err(|error| format!("读取 SQL 文件失败: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("读取 SQL 文件失败: {error}"))?;
     if !metadata.is_file() {
         return Err("所选路径不是文件".to_string());
     }
@@ -77,7 +81,14 @@ pub(crate) fn read_script(path: &str) -> Result<(String, u64), String> {
             metadata.len()
         ));
     }
-    let bytes = std::fs::read(target).map_err(|error| format!("读取 SQL 文件失败: {error}"))?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(MAX_SCRIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取 SQL 文件失败: {error}"))?;
+    if bytes.len() as u64 > MAX_SCRIPT_BYTES {
+        return Err("SQL 文件超过 100 MB 上限".to_string());
+    }
     if bytes.contains(&0) {
         return Err("SQL 文件包含 NUL 字节，已拒绝执行".to_string());
     }
@@ -404,7 +415,11 @@ pub async fn execute_sql_file(
             &app,
             &connection_id,
             &config.name,
-            &format!("-- SQL 脚本：{file_name}（{} 条语句）", summary.total),
+            &format!(
+                "-- SQL 脚本：{}（{} 条语句）",
+                super::comment_text(file_name),
+                summary.total
+            ),
             summary.elapsed_ms,
             success,
             history_error,

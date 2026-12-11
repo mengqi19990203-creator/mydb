@@ -1,5 +1,6 @@
 use super::{AppState, driver_for, ensure_writable, isolated_driver_for};
 use crate::db::driver::rename_ddl_object;
+use crate::db::sql_guard::ensure_create_table_or_view;
 use crate::models::{
     ColumnValue, TransferFailure, TransferOptions, TransferProgress, TransferResult, TransferTable,
 };
@@ -287,6 +288,10 @@ pub async fn transfer_table_data(
                     let ddl = source.dump_table_ddl(&table.source_table).await?;
                     let renamed =
                         rename_ddl_object(&ddl, &quote(&table.target_table, &target_kind))?;
+                    // The source server supplied this DDL. SQLx executes every
+                    // `;`-separated statement, so only a single CREATE TABLE /
+                    // VIEW may reach the target connection.
+                    ensure_create_table_or_view(&renamed, &target_kind)?;
                     target.execute(&renamed, 1).await?;
                 } else {
                     let columns = source.list_columns(&table.source_table).await?;

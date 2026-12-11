@@ -553,7 +553,10 @@ fn build_data_diff(
     let mut sql = String::new();
     sql.push_str(&format!(
         "-- mydb 数据同步：{} · {} → {} · {}\n",
-        source_label, source_table, target_label, target_table
+        super::comment_text(source_label),
+        super::comment_text(source_table),
+        super::comment_text(target_label),
+        super::comment_text(target_table)
     ));
     sql.push_str(&format!(
         "-- 新增 {} 行 · 更新 {} 行 · 删除 {} 行 · 一致 {} 行\n",
@@ -789,6 +792,10 @@ fn quote_string(value: &str, driver: &str) -> String {
             }
         }
         format!("'{escaped}'")
+    } else if driver == "postgres" {
+        // E-string: safe on servers with `standard_conforming_strings = off`,
+        // where a plain `'...'` ending in `\` would escape the quote.
+        crate::db::postgres_string_literal(value)
     } else {
         format!("'{}'", value.replace('\'', "''"))
     }
@@ -1062,11 +1069,16 @@ mod tests {
 
     #[test]
     fn escapes_literals_per_driver() {
-        assert_eq!(quote_string("O'Reilly", "postgres"), "'O''Reilly'");
+        assert_eq!(quote_string("O'Reilly", "postgres"), "E'O''Reilly'");
         assert_eq!(quote_string("O'Reilly\\x", "mysql"), "'O''Reilly\\\\x'");
+        assert_eq!(quote_string("a\\", "sqlite"), "'a\\'");
+        assert_eq!(
+            quote_string("a\\'; DROP TABLE t; --", "postgres"),
+            "E'a\\\\''; DROP TABLE t; --'"
+        );
         assert_eq!(sql_literal(&json!(true), "sqlite"), "1");
         assert_eq!(sql_literal(&json!(true), "postgres"), "TRUE");
-        assert_eq!(sql_literal(&json!({"a": 1}), "postgres"), "'{\"a\":1}'");
+        assert_eq!(sql_literal(&json!({"a": 1}), "postgres"), "E'{\"a\":1}'");
     }
 
     #[test]

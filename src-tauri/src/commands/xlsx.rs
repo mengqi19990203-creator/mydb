@@ -166,15 +166,26 @@ pub fn write_bytes_atomic(path: &str, contents: &[u8]) -> Result<u64, String> {
     ));
 
     // create_new refuses to follow a pre-planted symlink or reuse an existing
-    // path; the random suffix rules out guessing the name in advance.
+    // path; the random suffix rules out guessing the name in advance. The file
+    // is 0600 (it may contain full table data) and fsynced before the rename so
+    // a crash cannot leave a truncated export under the final name.
     {
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&temp)
             .map_err(|error| format!("写入文件失败: {error}"))?;
         file.write_all(contents).map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            format!("写入文件失败: {error}")
+        })?;
+        file.sync_all().map_err(|error| {
             let _ = std::fs::remove_file(&temp);
             format!("写入文件失败: {error}")
         })?;

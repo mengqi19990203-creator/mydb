@@ -1,3 +1,4 @@
+import { guardFormulaText, loadCsvFormulaGuard } from "./csv-safety";
 import { formatGridCell } from "./grid-search";
 import { isNumericCell } from "./grid-stats";
 
@@ -408,6 +409,11 @@ export function profileToTsv(
     "Top 值",
   ];
   if (sourceLabel) header.push("来源");
+  // Copied TSV is pasted into spreadsheets, so treat column names and min/max
+  // labels as formula-injection surface (CWE-1236) like the other copy paths.
+  const formulaGuard = loadCsvFormulaGuard();
+  const cell = (value: string | number) =>
+    guardFormulaText(tsvCell(value), value, formulaGuard);
   const lines = [header.join("\t")];
   for (const profile of profiles) {
     const cells = [
@@ -435,7 +441,7 @@ export function profileToTsv(
         .join("; "),
     ];
     if (sourceLabel) cells.push(sourceLabel);
-    lines.push(cells.map(tsvCell).join("\t"));
+    lines.push(cells.map(cell).join("\t"));
   }
   return lines.join("\n");
 }
@@ -450,11 +456,16 @@ export function profileToMarkdown(
     "| 列 | 类型 | NULL | NULL% | Distinct | 唯一值 | 重复值 | 最小 | 最大 | 平均 | 标准差 | 质量 |",
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
   ];
-  const escape = (value: string) =>
-    value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+  const formulaGuard = loadCsvFormulaGuard();
+  const escape = (value: string | number) =>
+    guardFormulaText(String(value), value, formulaGuard)
+      .replace(/\|/g, "\\|")
+      .replace(/\r?\n/g, " ");
+  const heading = escape(sourceLabel).replace(/[\r\n]/g, " ");
+  lines[0] = `### 列剖析 · ${heading}`;
   for (const profile of profiles) {
     lines.push(
-      `| ${escape(profile.key)} | ${PROFILE_TYPE_LABELS[profile.type]} | ${profile.nulls} | ${profile.nullPercent.toFixed(1)}% | ${profile.distinct} | ${profile.unique} | ${profile.duplicateValues} | ${profile.min ?? ""} | ${profile.max ?? ""} | ${profile.average === null ? "" : formatNumber(profile.average)} | ${profile.stddev === null ? "" : formatNumber(profile.stddev)} | ${escape(profile.quality.join(" / "))} |`,
+      `| ${escape(profile.key)} | ${PROFILE_TYPE_LABELS[profile.type]} | ${profile.nulls} | ${profile.nullPercent.toFixed(1)}% | ${profile.distinct} | ${profile.unique} | ${profile.duplicateValues} | ${escape(profile.min ?? "")} | ${escape(profile.max ?? "")} | ${profile.average === null ? "" : formatNumber(profile.average)} | ${profile.stddev === null ? "" : formatNumber(profile.stddev)} | ${escape(profile.quality.join(" / "))} |`,
     );
   }
   return lines.join("\n");

@@ -469,10 +469,13 @@ impl Nb3Archive {
                 // so only create the schema when it is really missing.
                 let schema = self.manifest.schema.trim();
                 if !schema.is_empty() {
-                    let literal = schema.replace('\'', "''");
+                    // E-string rather than a plain literal: the schema name
+                    // comes from an imported archive and must not be able to
+                    // escape the literal via `standard_conforming_strings`.
+                    let literal = crate::db::postgres_string_literal(schema);
                     let quoted = self.dialect.quote(schema);
                     header.push_str(&format!(
-                        "DO $nb3$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = '{literal}') THEN CREATE SCHEMA {quoted}; END IF; END $nb3$;\n"
+                        "DO $nb3$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = {literal}) THEN CREATE SCHEMA {quoted}; END IF; END $nb3$;\n"
                     ));
                     if schema == "public" {
                         header.push_str("SET search_path TO \"public\";\n");

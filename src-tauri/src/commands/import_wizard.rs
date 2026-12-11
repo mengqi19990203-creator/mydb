@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
 
+const MAX_CSV_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_CSV_ROWS: usize = 500_000;
+const MAX_JSON_BYTES: u64 = 50 * 1024 * 1024;
+
 fn delimiter_char(value: Option<&str>) -> Option<u8> {
     match value {
         None | Some("") => None,
@@ -66,12 +70,27 @@ pub(crate) fn read_tabular(
 }
 
 fn read_csv(path: &str, options: &ImportOptions) -> Result<TabularFile, String> {
-    let file = File::open(path).map_err(|error| format!("打开 CSV 失败: {error}"))?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path).map_err(|error| format!("打开 CSV 失败: {error}"))?;
+    let size = file
+        .metadata()
+        .map_err(|error| format!("读取 CSV 失败: {error}"))?
+        .len();
+    if size > MAX_CSV_BYTES {
+        return Err("CSV 文件超过 100 MB，请拆分后再导入".to_string());
+    }
     let mut content = Vec::new();
-    use std::io::Read;
-    BufReader::new(file)
-        .take(64 * 1024)
-        .read_to_end(&mut content)
+    {
+        // Read the sniff bytes through the same handle that is later parsed,
+        // so the file cannot be swapped between the size check and parsing.
+        let handle = &file;
+        BufReader::new(handle)
+            .take(64 * 1024)
+            .read_to_end(&mut content)
+            .map_err(|error| format!("读取 CSV 失败: {error}"))?;
+    }
+    // The sniff advanced the shared file offset; rewind before parsing.
+    file.seek(SeekFrom::Start(0))
         .map_err(|error| format!("读取 CSV 失败: {error}"))?;
     let content = String::from_utf8_lossy(&content);
     let first_line = content
@@ -85,10 +104,12 @@ fn read_csv(path: &str, options: &ImportOptions) -> Result<TabularFile, String> 
         .has_headers(false)
         .delimiter(delimiter)
         .flexible(true)
-        .from_path(path)
-        .map_err(|error| format!("打开 CSV 失败: {error}"))?;
+        .from_reader(file);
     let mut records: Vec<(usize, Vec<String>)> = Vec::new();
     for record in reader.records() {
+        if records.len() >= MAX_CSV_ROWS {
+            return Err("CSV 行数超过 500,000 行，请拆分后再导入".to_string());
+        }
         let record = record.map_err(|error| format!("读取 CSV 行失败: {error}"))?;
         let line = record
             .position()
@@ -147,11 +168,26 @@ fn json_cell(value: &Value) -> String {
 }
 
 fn read_json(path: &str) -> Result<TabularFile, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("读取 JSON 失败（仅支持 UTF-8）: {error}"))?;
-    if text.len() > 50 * 1024 * 1024 {
+    use std::io::Read;
+    let file = File::open(path).map_err(|error| format!("打开 JSON 失败: {error}"))?;
+    let size = file
+        .metadata()
+        .map_err(|error| format!("读取 JSON 失败: {error}"))?
+        .len();
+    if size > MAX_JSON_BYTES {
         return Err("JSON 文件超过 50 MB，请拆分后再导入".to_string());
     }
+    // Bound the read as well, so a file that grows after the metadata check
+    // still cannot be buffered without limit.
+    let mut bytes = Vec::new();
+    file.take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取 JSON 失败: {error}"))?;
+    if bytes.len() as u64 > MAX_JSON_BYTES {
+        return Err("JSON 文件超过 50 MB，请拆分后再导入".to_string());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "读取 JSON 失败（仅支持 UTF-8）: 文件不是有效的 UTF-8 文本".to_string())?;
     let parsed: Value =
         serde_json::from_str(&text).map_err(|error| format!("解析 JSON 失败: {error}"))?;
     let rows = match parsed {
@@ -261,6 +297,31 @@ fn unique_xlsx_columns(values: Vec<String>, width: usize) -> Vec<String> {
     columns
 }
 
+/// .xlsx is a ZIP container; the on-disk size says nothing about how much XML
+/// calamine will materialise. Reject archives whose central directory declares
+/// an oversized uncompressed payload before calamine expands them.
+fn check_xlsx_expanded_size(path: &str) -> Result<(), String> {
+    const MAX_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 10_000;
+    let file = File::open(path).map_err(|error| format!("打开 Excel 文件失败: {error}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("读取 Excel 失败（文件可能已加密或损坏）: {error}"))?;
+    if archive.len() > MAX_ENTRIES {
+        return Err("Excel 文件内部条目过多，已拒绝导入".to_string());
+    }
+    let mut total = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|error| format!("读取 Excel 失败（文件可能已加密或损坏）: {error}"))?;
+        total = total.saturating_add(entry.size());
+        if entry.size() > MAX_EXPANDED_BYTES || total > MAX_EXPANDED_BYTES {
+            return Err("Excel 文件解压后超过 512 MB 上限，已拒绝导入".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn read_xlsx(path: &str, options: &ImportOptions) -> Result<TabularFile, String> {
     let file_size = std::fs::metadata(path)
         .map_err(|error| format!("打开 Excel 文件失败: {error}"))?
@@ -268,6 +329,7 @@ fn read_xlsx(path: &str, options: &ImportOptions) -> Result<TabularFile, String>
     if file_size > 50 * 1024 * 1024 {
         return Err("Excel 文件超过 50 MB，请拆分后再导入".to_string());
     }
+    check_xlsx_expanded_size(path)?;
 
     let mut workbook: Xlsx<_> =
         open_workbook(path).map_err(|error| format!("读取 Excel 失败（文件可能已加密或损坏）: {error}"))?;

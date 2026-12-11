@@ -1,5 +1,6 @@
 import type { DatabaseDocsSnapshot, DocsTable } from "./types";
 import type { DocsNote } from "./database-docs";
+import { guardFormulaText, loadCsvFormulaGuard } from "./csv-safety";
 
 export interface DocsMeta {
   connectionName: string;
@@ -29,20 +30,22 @@ function slug(value: string): string {
 
 /// Markdown viewers commonly allow raw HTML. Database object names and
 /// comments are attacker-controlled in a shared database, so neutralize HTML
-/// before they land in the exported document. Entities render as the original
-/// characters, so normal output is unchanged.
+/// and Markdown link/image syntax before they land in the exported document.
+/// Entities and escaped characters render as the original characters, so
+/// normal output is unchanged.
 function mdText(value: string): string {
   return value
+    .replaceAll("\\", "\\\\")
+    .replaceAll("|", "\\|")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 }
 
 function mdCell(value: string): string {
-  return mdText(value || "—")
-    .replaceAll("\\", "\\\\")
-    .replaceAll("|", "\\|")
-    .replace(/\r?\n/g, "<br>");
+  return mdText(value || "—").replace(/\r?\n/g, "<br>");
 }
 
 function hasAnyRelation(tables: DocsTable[]): boolean {
@@ -148,7 +151,9 @@ export function buildMarkdown(
 }
 
 function escapeHtml(value: string): string {
-  return value
+  // The report may be imported into Excel / Numbers as an HTML table, which
+  // parses cell text as formulas. Apply the same guard as CSV / dataset export.
+  return guardFormulaText(value, value, loadCsvFormulaGuard())
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")

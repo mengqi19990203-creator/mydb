@@ -74,10 +74,6 @@ fn escape_sql_literal(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "''")
 }
 
-fn escape_postgres_literal(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
 /// SHOW GRANTS on old MySQL versions could include an identified password
 /// hash. The panel is read-only and must never expose hashes.
 fn sanitize_grant(line: &str) -> Option<String> {
@@ -648,14 +644,14 @@ pub async fn server_user_grants(
         });
     }
 
-    let role = escape_postgres_literal(&name);
+    let role = crate::db::postgres_string_literal(&name);
     let memberships = driver
         .execute(
             &format!(
                 "SELECT g.rolname FROM pg_auth_members m \
                  JOIN pg_roles r ON r.oid = m.member \
                  JOIN pg_roles g ON g.oid = m.roleid \
-                 WHERE r.rolname = '{role}' ORDER BY g.rolname LIMIT 200"
+                 WHERE r.rolname = {role} ORDER BY g.rolname LIMIT 200"
             ),
             200,
         )
@@ -669,9 +665,9 @@ pub async fn server_user_grants(
     let privileges = driver
         .execute(
             &format!(
-                "SELECT has_database_privilege('{role}', current_database(), 'CONNECT'), \
-                        has_database_privilege('{role}', current_database(), 'CREATE'), \
-                        has_database_privilege('{role}', current_database(), 'TEMPORARY')"
+                "SELECT has_database_privilege({role}, current_database(), 'CONNECT'), \
+                        has_database_privilege({role}, current_database(), 'CREATE'), \
+                        has_database_privilege({role}, current_database(), 'TEMPORARY')"
             ),
             10,
         )

@@ -69,9 +69,14 @@ const targetScopeName = computed(
 const diffStatements = computed<string[]>(
   () => diff.value?.tables.flatMap((table) => table.sql) ?? [],
 );
+// Match destructive keywords anywhere in a statement, not just at the start:
+// an injected or hand-edited statement such as `ALTER TABLE ... DROP COLUMN`
+// must still require the explicit confirmation.
+const DANGEROUS_STATEMENT_PATTERN =
+  /\bDROP\s+(?:TABLE|VIEW|INDEX|DATABASE|SCHEMA|COLUMN)\b|\bTRUNCATE\b/i;
 const dangerousStatements = computed(() =>
   diffStatements.value.filter((statement) =>
-    statement.trim().toUpperCase().startsWith("DROP "),
+    DANGEROUS_STATEMENT_PATTERN.test(statement),
   ),
 );
 const statementKinds = computed(() => {

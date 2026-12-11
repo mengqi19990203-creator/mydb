@@ -148,6 +148,22 @@ pub(crate) fn engine_label(driver: &str, flavor: &str) -> String {
     crate::flavor::label(driver, flavor)
 }
 
+/// Collapses line breaks in text that is embedded in a generated `--` comment.
+/// Object names and file names may contain `\n`; left as-is it would end the
+/// comment and turn the remainder into executable SQL.
+pub(crate) fn comment_text(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
+}
+
+/// One sanitized `-- ...` line, including the trailing newline.
+pub(crate) fn comment_line(text: &str) -> String {
+    format!("-- {}\n", comment_text(text))
+}
+
+/// Shared with `db::postgres`; re-exported here so command modules can keep
+/// using `super::canonical_fk_action`.
+pub(crate) use crate::db::canonical_fk_action;
+
 /// Warn when two connections share a driver but not a flavor (MySQL ↔ OceanBase).
 pub(crate) fn flavor_warning(
     source_driver: &str,
@@ -169,6 +185,14 @@ pub(crate) fn flavor_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_text_cannot_end_the_comment_line() {
+        assert_eq!(comment_text("a\nb\rc"), "a b c");
+        let line = comment_line("table\nDROP TABLE victim; --");
+        assert_eq!(line, "-- table DROP TABLE victim; --\n");
+        assert_eq!(line.matches('\n').count(), 1);
+    }
 
     #[test]
     fn standalone_query_windows_lock_only_their_connection() {

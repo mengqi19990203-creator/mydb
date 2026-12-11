@@ -141,7 +141,7 @@ fn mysql_literal(value: &str) -> String {
 }
 
 fn postgres_literal(value: &str) -> String {
-    value.replace('\'', "''")
+    crate::db::postgres_string_literal(value)
 }
 
 fn postgres_regclass(schema: &str, name: &str) -> String {
@@ -150,7 +150,7 @@ fn postgres_regclass(schema: &str, name: &str) -> String {
         schema.replace('"', "\"\""),
         name.replace('"', "\"\"")
     );
-    format!("'{}'::regclass", postgres_literal(&qualified))
+    format!("{}::regclass", postgres_literal(&qualified))
 }
 
 fn tls_label(config: &ConnectionConfig) -> String {
@@ -707,7 +707,7 @@ async fn postgres_object_sections(
                         COALESCE(obj_description(c.oid), '') \
                  FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = '{schema_literal}' AND c.relname = '{name_literal}' \
+                 WHERE n.nspname = {schema_literal} AND c.relname = {name_literal} \
                  LIMIT 1"
             ),
             1,
@@ -762,7 +762,7 @@ async fn postgres_object_sections(
                 &format!(
                     "SELECT COALESCE(last_vacuum::text, ''), COALESCE(last_analyze::text, '') \
                      FROM pg_stat_user_tables \
-                     WHERE schemaname = '{schema_literal}' AND relname = '{name_literal}'"
+                     WHERE schemaname = {schema_literal} AND relname = {name_literal}"
                 ),
                 1,
             )
@@ -1687,7 +1687,14 @@ mod tests {
     fn quotes_driver_identifiers_and_scopes() {
         assert_eq!(sqlite_quote("a\"b"), "\"a\"\"b\"");
         assert_eq!(mysql_literal("a'b"), "a''b");
-        assert_eq!(postgres_regclass("public", "we\"ird"), "'\"public\".\"we\"\"ird\"'::regclass");
+        assert_eq!(
+            postgres_regclass("public", "we\"ird"),
+            "E'\"public\".\"we\"\"ird\"'::regclass"
+        );
+        assert_eq!(
+            postgres_literal("a\\'; DROP TABLE t; --"),
+            "E'a\\\\''; DROP TABLE t; --'"
+        );
         assert_eq!(scope_label("db", Some("public")), "db · public");
         assert_eq!(scope_label("", None), "—");
     }

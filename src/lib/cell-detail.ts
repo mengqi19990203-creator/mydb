@@ -345,6 +345,31 @@ export function escapeHtml(text: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/// The sandbox blocks scripts, but `<meta http-equiv="refresh">` still makes
+/// the preview frame navigate to a remote URL (IP/timing leak and attacker
+/// content inside the viewer). Parse the fragment and drop refresh metas;
+/// character references in attribute values are decoded by the parser, so this
+/// also catches obfuscated forms a simple regex would miss.
+function stripMetaRefresh(html: string): string {
+  const fallback = () =>
+    html.replace(
+      /<meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh[^>]*>/gi,
+      "",
+    );
+  if (typeof DOMParser === "undefined") return fallback();
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    for (const meta of Array.from(doc.querySelectorAll("meta[http-equiv]"))) {
+      if ((meta.getAttribute("http-equiv") ?? "").trim().toLowerCase() === "refresh") {
+        meta.remove();
+      }
+    }
+    return `${doc.head.innerHTML}${doc.body.innerHTML}`;
+  } catch {
+    return fallback();
+  }
+}
+
 /// Sandboxed HTML preview document: no scripts, forms, popups or external
 /// network requests. Styles are allowed so pasted HTML renders reasonably.
 export function htmlPreviewDocument(html: string): string {
@@ -354,7 +379,7 @@ export function htmlPreviewDocument(html: string): string {
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;" />',
     "<style>html,body{margin:0;padding:12px;background:#fff;color:#222;font:13px/1.5 system-ui,sans-serif;} img{max-width:100%;}</style>",
     "</head><body>",
-    html,
+    stripMetaRefresh(html),
     "</body></html>",
   ].join("");
 }

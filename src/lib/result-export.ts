@@ -97,6 +97,10 @@ function markdownCell(value: unknown): string {
   return text
     .replaceAll("\\", "\\\\")
     .replaceAll("|", "\\|")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
     .replace(/\r\n|\r|\n/g, "<br>");
 }
 

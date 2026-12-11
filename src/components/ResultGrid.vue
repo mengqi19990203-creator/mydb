@@ -1565,7 +1565,7 @@ function copyHeaderName() {
   const menu = headerMenu.value;
   const name = menu ? props.result?.columns[menu.colIndex] : undefined;
   if (name) {
-    void writeClipboard(name, "已复制列名");
+    void writeClipboard(guardedClipboardText(name, name), "已复制列名");
   } else {
     closeMenus();
   }
@@ -1679,7 +1679,7 @@ function copyColumnName() {
   const menu = cellMenu.value;
   const name = menu ? props.result?.columns[menu.colIndex] : undefined;
   if (!name) return;
-  void writeClipboard(name, "已复制列名");
+  void writeClipboard(guardedClipboardText(name, name), "已复制列名");
 }
 
 function copyAsJson() {

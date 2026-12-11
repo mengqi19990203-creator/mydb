@@ -25,6 +25,64 @@ function normalizedDefault(value: string | null | undefined): string {
   return (value ?? "").trim();
 }
 
+/**
+ * True when a metadata-derived fragment (column type, default expression) can
+ * be spliced into a generated ALTER/CREATE statement without escaping it. The
+ * column editor is prefilled from server metadata, so a hostile server could
+ * otherwise return a type such as `INT); DROP TABLE victim; --` and have it
+ * executed when the user saves an unrelated change. Mirrors the Rust
+ * `is_safe_sql_fragment` guard: no statement separators, comments, unbalanced
+ * quotes/parentheses or top-level commas.
+ */
+export function isSafeSqlFragment(fragment: string, driver: Driver): boolean {
+  if (!fragment || fragment.includes("\0")) return false;
+  let depth = 0;
+  let index = 0;
+  while (index < fragment.length) {
+    const character = fragment[index];
+    const next = fragment[index + 1];
+    if (
+      character === "'" ||
+      character === '"' ||
+      (character === "`" && driver !== "postgres") ||
+      (character === "[" && driver === "sqlite")
+    ) {
+      const close = character === "[" ? "]" : character;
+      let end = index + 1;
+      let closed = false;
+      while (end < fragment.length) {
+        if (fragment[end] === close) {
+          if (close !== "]" && fragment[end + 1] === close) {
+            end += 2;
+            continue;
+          }
+          closed = true;
+          end += 1;
+          break;
+        }
+        end += 1;
+      }
+      if (!closed) return false;
+      index = end;
+      continue;
+    }
+    if (character === "(") depth += 1;
+    else if (character === ")") {
+      if (!depth) return false;
+      depth -= 1;
+    } else if (character === "," && depth === 0) return false;
+    else if (character === ";") return false;
+    else if (character === "-" && next === "-") return false;
+    else if (character === "/" && next === "*") return false;
+    else if (character === "*" && next === "/") return false;
+    else if (character.charCodeAt(0) < 0x20 && !/\s/.test(character)) {
+      return false;
+    }
+    index += 1;
+  }
+  return depth === 0;
+}
+
 function sqlCommentLiteral(value: string | null | undefined): string {
   return `'${(value ?? "").replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
 }
@@ -76,6 +134,17 @@ export function buildColumnStatements(
   const type = draft.type.trim();
   if (!name) throw new Error("字段名不能为空");
   if (!type) throw new Error("字段类型不能为空");
+  if (!isSafeSqlFragment(type, driver)) {
+    throw new Error(
+      "字段类型包含分号、注释或未闭合的引号 / 括号，已拒绝生成语句；请检查源元数据后手动修改",
+    );
+  }
+  const defaultText = draft.defaultValue.trim();
+  if (defaultText && !isSafeSqlFragment(defaultText, driver)) {
+    throw new Error(
+      "字段默认值包含分号、注释或未闭合的引号 / 括号，已拒绝生成语句；请检查源元数据后手动修改",
+    );
+  }
 
   if (!existing) {
     if (driver === "sqlite" && !draft.nullable && !draft.defaultValue.trim()) {

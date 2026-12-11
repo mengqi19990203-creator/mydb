@@ -4,6 +4,59 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **只读模式 SQLite PRAGMA 绕过**：只读分类器此前只检查 `PRAGMA` 后的第一个标识符，带 schema 限定或引号的写法（`PRAGMA main.wal_checkpoint`、`PRAGMA 'main'.'wal_checkpoint'`、`` PRAGMA `main`.`optimize` `` 等）会绕过 `wal_checkpoint` / `optimize` / `incremental_vacuum` 拦截。现在对无参数的 PRAGMA 重新扫描整条语句（保留引号内容、剥离注释），上述写法都会被拒绝；`PRAGMA main.table_info(t)` 等只读内省写法不受影响。补充正反回归用例。
+- **只读模式 MariaDB 可执行注释绕过**：MariaDB 会执行 `/*M! ... */`、`/*M!100100 ... */` 注释体内的 SQL，只读分类器此前只拒绝 MySQL 的 `/*! ... */`，可把写操作或 `load_file` 藏在 `/*M! */` 中。现在 MySQL 方言连接遇到两种可执行注释都直接拒绝，并补充回归用例。
+- **只读模式 PostgreSQL 副作用函数补漏**：危险函数名单新增 `lo_create` / `lo_unlink` / `lo_put` / `lo_from_bytea` / `lo_truncate` / `lowrite`（大对象写入）、`brin_summarize_*` / `gin_clean_pending_list`（索引页维护）、`pg_replication_slot_advance` / `pg_copy_*_replication_slot`（复制槽写入）、`pg_stat_reset*`（统计信息重置）与 `pg_wal_replay_pause` / `pg_wal_replay_resume`，避免只读连接通过 `SELECT function(...)` 触发写副作用；补充回归用例。
+- **SQLite 字段修改的类型 / 默认值注入**：SQLite 重建字段（修改类型、可空或默认值）时，类型文本直接拼进 `CREATE TABLE`、默认值也原样拼接；恶意服务端可在 `data_type` 或默认值中返回 `INTEGER); DROP TABLE victim; --`，用户保存一次无关修改就会执行。现在整个类型按标识符加引号（SQLite 保留类型亲和性，`PRAGMA table_info` 仍返回原文），默认值改用片段校验拒绝分号、注释、未闭合引号 / 括号与顶层逗号；补充恶意类型与默认值的回归测试。
+- **结构同步生成 DDL 的元数据注入**：结构同步按源库字段类型 / 默认值生成 `CREATE TABLE`、`ADD COLUMN`、`ALTER COLUMN` 时原样拼接服务端元数据。现在按 MySQL / PostgreSQL / SQLite 方言校验类型与默认值片段，不安全时不再生成语句并给出警告；MySQL 默认值的原始表达式分支同样校验，普通文本回退为重引号字面量（分号与注释落在字符串内，不会执行），PostgreSQL 保留原始表达式，校验失败即放弃生成。补充 `INT); DROP TABLE victim; --`、`0); DROP TABLE victim; --` 等拒绝用例。
+- **字段编辑器预填元数据未校验**：字段编辑器的类型 / 默认值由服务端元数据预填，保存时直接拼进生成的 ALTER 语句。新增前端 `isSafeSqlFragment`（方言感知的引号 / 括号 / 注释 / 分隔符扫描，与 Rust 规则一致），不安全时拒绝生成并提示手动修改。
+- **PostgreSQL 字面量在 `standard_conforming_strings = off` 下可被反斜杠逃逸**：应用生成的 PostgreSQL INSERT / UPDATE / DELETE、SQL 导出、对象搜索 LIKE、服务器角色查询、对象详情与 `regclass`、Navicat NB3 导入与条件更新过滤此前使用普通 `'...'` 字面量，只加倍单引号；服务端关闭标准字符串后，值末尾的反斜杠会转义收尾引号，后续文本变成 SQL。现在统一使用 `E'...'` 字面量并先加倍反斜杠、再加倍单引号（E-string 的转义语义与 `standard_conforming_strings` 无关），补充恶意反斜杠 / 引号组合回归测试；SQLite 与 MySQL 行为不变。
+- **MySQL 例程导出的固定分隔符**：全库导出 MySQL 存储过程 / 函数时固定使用 `DELIMITER $$`，例程体（字符串或注释）中出现 `$$` 会提前结束 `CREATE`，其余内容按独立语句执行。现在按例程体生成随机 `$$mydb<uuid>$$` 分隔符，并确保正文不包含该串；补充回归测试。
+- **生成 SQL 的 `--` 注释头可被换行截断**：数据导出、结构同步、数据同步与 SQL 文件执行历史把表名、连接标签、文件名、状态和警告直接写进 `--` 注释；对象名含 `\r` / `\n` 时注释提前结束，其余内容成为可执行 SQL。现在统一经 `comment_text` 把换行折叠为空格，补充回归测试。
+- **结构同步危险语句确认只看开头**：结构同步对话框此前只把以 `DROP ` 开头的语句列入危险清单，`ALTER TABLE ... DROP COLUMN`、`DROP VIEW / INDEX / DATABASE / SCHEMA` 或 `TRUNCATE` 不会触发输入确认。现在按整条语句匹配 `DROP TABLE|VIEW|INDEX|DATABASE|SCHEMA|COLUMN` 与 `TRUNCATE`，命中即要求确认。
+- **HTML 预览可被 `<meta http-equiv="refresh">` 导航**：结果集 HTML 预览使用 sandbox，但 meta refresh 仍会让预览框架跳转到远程地址（IP / 时序泄露，并在查看器内加载攻击者内容）。现在先用 DOMParser 解析并移除所有 `http-equiv=refresh` 的 meta（包括字符引用混淆形式），解析器不可用时回退正则。
+- **Markdown 导出的链接 / 图片注入**：查询结果、复制为 Markdown、数据库文档与结果对比 / 剖析导出的表格单元格此前只转义 `\` 与 `|`，单元格文本中的 `[` `]` `<` `>` 可构造 Markdown 链接、图片与原始 HTML。现在统一转义（`\[` `\]`、`&lt;` `&gt;`），列剖析标题中的来源标签也折叠换行并转义；同时修正数据库文档 `mdCell` 的重复转义。
+- **TSV / HTML 文档导出的公式注入补漏**：结果对比摘要 TSV、列剖析 TSV 与数据库文档 HTML 报告的列名、来源标签与单元格值此前未走公式防护，粘贴进 Excel 或作为 HTML 表格导入时可触发公式。现在与 CSV 导出共用 `guardFormulaText`（受设置中心开关控制），TSV 单元格同时折叠制表符与换行。
+- **复制列名的公式注入补漏**：结果网格右键「复制列名」直接写剪贴板，恶意列名以 `=` / `+` / `-` / `@` 开头时粘贴进表格会变成公式。现在经 `guardedClipboardText` 处理。
+- **无密钥时本地敏感数据降级明文**：`secureSetItem` 在钥匙串密钥不可用且目标键没有旧密文时，直接把值以明文写入 localStorage；密钥初始化失败后，查询标签 SQL、AI 对话、数据集等会静默变成明文，与静态加密承诺不符。现在无密钥时写入一律失败关闭，保留已有密文，由调用方显示保存失败。
+- **含密码剪贴板在读取失败时不清空**：60 秒自动清空逻辑在读取当前剪贴板失败时直接放弃，含密码文本可能长期留在剪贴板。现在读取失败也会尝试清空，只有清空自身失败才放弃。
+- **备份目录可写性探测使用可预测文件名**：探测文件名为 `.mydb-backup-test-<pid>`，可被同目录其他进程预置符号链接，把探测写入引向其他文件。现在使用随机 UUID 并以 `create_new` 独占创建。
+- **导出文件权限与落盘完整性**：表数据 SQL、全库导出与 XLSX 导出的临时文件按进程 umask（通常 0644）创建，可能被其他本地用户读取，且未 fsync 就 rename，崩溃后可能留下截断文件。现在 Unix 下以 `0600` + `create_new` 创建，写入完成后 `sync_all` 再替换目标。
+- **SQLite 备份 / 恢复的符号链接与临时文件**：SQLite 备份目标用 `exists()` 判断（跟随符号链接，悬空链接返回 false），`VACUUM INTO` 会通过悬空链接创建文件；恢复临时文件使用可预测名字、继承源权限且未 fsync，安全备份名精确到秒也可预测。现在目标存在性改用 `symlink_metadata`，恢复临时文件使用随机名 + `create_new` + `0600` + `sync_all` 后 rename，安全备份文件名追加 UUID。
+- **导入 / 打开文件先检查后按路径读取**：CSV / JSON 导入、SQL 文件读取（编辑器与执行路径）与 GridFS 上传此前先读元数据再按路径读取，文件可在两步之间被替换为更大的文件而绕过大小限制。现在在同一句柄上检查并读取，再用 `take(cap + 1)` 兜底；CSV 嗅探与解析复用同一句柄并 `seek(0)`。
+- **CSV / JSON 导入资源上限**：CSV 新增 100 MB 与 500,000 行上限；JSON 的 50 MB 上限改为有界读取（检查后文件增长也不会无限缓冲），并明确提示非 UTF-8 文件。
+- **XLSX 解压炸弹**：`.xlsx` 是 ZIP，磁盘大小不能反映 calamine 解压后的内存占用。现在解析前读取 ZIP 中央目录，拒绝条目数超过 10,000 或声明解压总量超过 512 MB 的文件；`zip` 作为直接依赖加入（与 calamine 使用同一版本）。
+- **MongoDB 备份恢复资源上限**：`manifest.json` 此前无上限读取，集合 dump 用 `lines()` 读取可被超长行耗尽内存。现在清单读取最多 10 MB，每行最多 16 MB 并校验 UTF-8，超出时按文档序号报错。
+- **GridFS 上传 / 下载的大小竞态与缓冲**：上传先检查元数据再按路径读取，文件可被换成超大文件；下载先完整读入内存再检查 500 MB 上限。现在上传在同一句柄上检查并 `take(200 MB + 1)` 读取，下载在读取时即用 `take(500 MB + 1)` 限制。
+- **Windows 备份文件名模板**：模板可包含 `:`（NTFS 备用数据流）与 `CON` / `NUL` / `COM1` 等设备名，生成路径可能指向设备或 ADS。Windows 下现在替换 `< > : " | ? *` 与控制字符、去掉结尾空格 / 点、为保留设备名加 `_` 前缀；其他平台行为不变。
+- **服务端 DDL 可附带多条语句**：SQLx 0.9 的 `raw_sql` 会执行以 `;` 分隔的多条语句，MySQL 连接还启用了 `CLIENT_MULTI_STATEMENTS`。数据复制的同引擎建表、SQLite 表 / 视图复制与字段重建、MySQL / PostgreSQL 视图复制此前直接执行服务端返回的 DDL（`SHOW CREATE`、`sqlite_master`、`pg_get_viewdef`），恶意或被攻破的源库可让用户在另一个生产连接上执行任意 SQL。现在执行前要求 DDL 是单条 `CREATE TABLE / VIEW / INDEX`，拒绝 MySQL / MariaDB 可执行注释和触发器 / 事件等有副作用的对象，校验失败即中止。
+- **结构同步直接使用源 DDL**：结构同步对目标缺失的表会原样生成源连接 `SHOW CREATE` / `sqlite_master` 的 DDL，再到目标连接执行。现在先做单条 `CREATE TABLE / VIEW` 校验，不通过时不再使用源文本，改为按已校验的字段元数据生成基础建表语句并给出警告。
+- **PostgreSQL 建表 DDL 元数据注入**：PostgreSQL 表结构 / 表 DDL 导出按 `data_type` 与 `default_value` 拼接 `CREATE TABLE`，此前未校验；恶意服务端可返回 `int; DROP TABLE victim; --` 之类的字段类型或默认值。现在两处片段按 PostgreSQL 方言校验，不安全时拒绝生成并提示手动处理；普通数组默认值（`ARRAY[1, 2]`）与 E-string 不受影响。
+- **SQL 片段校验可被反斜杠 / E-string 引号奇偶绕过**：`is_safe_sql_fragment` 此前只按一种会话设置解释字符串。MySQL 的 `NO_BACKSLASH_ESCAPES` 与 PostgreSQL 的 `standard_conforming_strings = off` 会改变普通字符串中 `\'` 的结束位置，`'a\''; DROP TABLE victim; --'`、`E'\''; DROP TABLE victim; --'` 在一个解释下是一个字符串、在另一个解释下是多条语句。现在片段包含反斜杠时同时按两种读取校验，两边都安全才放行；同时允许 PostgreSQL 数组下标内的顶层逗号，避免 `ARRAY[1, 2]` 默认值被误拒。
+- **表数据导出与 MongoDB 备份文件权限 / 落盘**：表数据 CSV / JSON / SQL 导出的临时文件与 MongoDB 备份的集合文件、清单此前按 umask（通常 0644）创建且未 fsync，其他本地用户可读，崩溃后可能留下截断文件。现在 Unix 下统一以 `0600` + `create_new` 创建，写入完成后 `sync_all` 再提交 / rename。
+- **外键引用动作的元数据注入**：结构同步与表 DDL 导出按服务端 `information_schema` 返回的 `ON DELETE` / `ON UPDATE` 原文拼接 `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`，恶意或被攻破的源库可返回 `CASCADE; DROP TABLE victim; --`，额外语句会被写进在目标连接执行的同步 SQL（或导出文件）。现在只接受 SQL 标准动作（`NO ACTION` / `RESTRICT` / `CASCADE` / `SET NULL` / `SET DEFAULT`，大小写与空白规范化），其余值拒绝生成该外键语句并给出警告；`NO ACTION` 继续省略不写。补充恶意动作与普通 `CASCADE` / `SET NULL` 的回归测试；SQL 导出因外键被跳过时也会记入失败清单而不是静默遗漏。
+- **SQLite 字段重建恢复触发器时的语句拼接**：修改 SQLite 字段会重建表，再按 `sqlite_master` 中的 `type, sql` 恢复原索引与触发器；触发器正文本身包含分号，而 `raw_sql` 会执行以 `;` 分隔的多条语句，被篡改的数据库文件可在 `sqlite_master.sql` 中写入 `CREATE TRIGGER ... END; DROP TABLE victim; --`，用户保存一次字段修改就会执行。现在恢复前按类型校验：索引必须是单条 `CREATE INDEX`，触发器必须是单条 `CREATE TRIGGER`，`BEGIN ... END` 完整闭合且 `END` 之后除一个结尾分号外不能再有任何记号；未知对象类型直接中止并回滚。补充触发器正文含分号 / 字符串 / `CASE`、`WHEN CASE ... END` 与追加语句的正反用例。
+- **PostgreSQL 参数类型转换的类型名注入**：应用生成的 PostgreSQL INSERT / UPDATE / DELETE 把服务端 `format_type` 返回的字段类型原样拼进 `$n::<类型>` 占位符。语句走扩展协议不会执行多语句，但恶意类型 `int, admin = true` 能借顶层逗号改写 UPDATE 实际写入的列。现在拼接前按 PostgreSQL 方言校验类型片段，不安全时省略转换，由 PostgreSQL 按目标列推断类型或让语句直接失败；补充普通类型（`timestamp(3) with time zone`、`character varying(20)[]`）与恶意类型（逗号、注释、分号）的单测。
+- **MySQL 全库导出的反斜杠转义可被导入端当成 SQL**：全库导出的文本值由服务端 `QUOTE()`（OceanBase 为客户端 `mysql_quote_literal`）生成反斜杠转义的字面量，文件头此前只写 `SET NAMES` / `SET FOREIGN_KEY_CHECKS`。若导入会话启用了 `NO_BACKSLASH_ESCAPES`，`\'` 会被读成「反斜杠 + 结束引号」；被攻破的源库只需返回一个以 `\'` 结尾再拼接语句的值，导出文件导入生产库时就会执行其中的 SQL。现在 MySQL 导出在文件头保存 `@@SQL_MODE` 并固定为 `NO_AUTO_VALUE_ON_ZERO`（与 mysqldump 一致，同时保留 0 自增值），文件尾恢复原模式；补充固定 / 恢复语句可被内置 SQL 文件执行器正确切分与执行的回归测试。
+- **MySQL 事件导出的调度元数据注入**：不支持 `SHOW CREATE EVENT` 的兼容服务器（OceanBase 等）会用 `information_schema.events` 拼装 `CREATE EVENT`，其中 `interval_value` / `interval_field` 未加引号直接拼进 `EVERY ...`。被攻破的源库返回 `1; DROP TABLE victim; --` 时，导出文件在目标库执行就会带上额外语句。现在数值必须是纯无符号整数、单位必须属于 MySQL 文档列出的间隔单位，异常值直接中止该事件的导出并记入失败清单，不会写出可执行内容；补充恶意数值 / 单位的单测。
+
+### 内部
+
+- `db::sql_guard` 的 `strip_sql` 增加引号保留策略（`Quoted::Drop / Identifiers / All`），PRAGMA 分析改用保留全部引号内容的重扫描；补充 schema 限定、引号与 MariaDB 可执行注释的单元测试。
+- 新增 `db::is_safe_sql_fragment` 与 `SqlFragmentDialect`，作为结构同步、SQLite 字段重建与前端 `alter.ts` 共用的片段校验规则；新增 `db::postgres_string_literal`，统一生成不受 `standard_conforming_strings` 影响的 `E'...'` 字面量；新增 `commands::comment_text` / `comment_line`，统一折叠生成注释中的换行。相关调用点改为复用这些 helper，并补充各模块单测。
+- `src-tauri/Cargo.toml` / `Cargo.lock` 新增 `zip = 9.8.2`（`default-features = false`）直接依赖，仅用于 XLSX 解压前检查中央目录；与 calamine 已使用的版本一致，不引入重复实现。
+- `SECURITY.md` 支持范围更新为当前 `0.16.x`，只读模式说明补充 MariaDB 可执行注释、SQLite 限定 PRAGMA 与 PostgreSQL 副作用函数；修正 Redis 已支持 SSH 隧道的过时描述。同步补充 SQL 片段校验、PostgreSQL E-string、静态加密失败关闭、导入 / 恢复上限、导出权限与 fsync、HTML 预览与 Markdown / 公式防护的新边界。
+- `db::sql_guard` 新增 `ensure_single_statement` / `ensure_create_table_or_view` / `ensure_create_index`，统一用两种反斜杠读取检查语句数量与对象类型；`escape_passes` 同时服务只读分类与 DDL 校验。数据复制、SQLite 字段重建 / 表与视图复制、MySQL / PostgreSQL 视图复制、结构同步的源 DDL 全部接入这些 helper，并补充多语句、可执行注释、触发器 / 事件与索引误判的单元测试。
+- `db::is_safe_sql_fragment` 改为可执行两次解析（默认转义与字面反斜杠），PostgreSQL 额外跟踪数组方括号深度；`db::skip_quoted` 按方言与 E-string 选择转义规则。补充 E-string、MySQL 反斜杠、数组默认值与括号不配对的回归测试。
+- PostgreSQL `build_table_ddl` 返回 `Result`，在拼接前校验字段类型与默认值；`table_structure` 与 `dump_table_ddl` 传播错误。补充恶意类型 / 默认值与普通数组、E-string 的单测。
+- 新增 `commands::canonical_fk_action`，把外键引用动作限制在 SQL 标准集合内；结构同步的 `add_foreign_key_sql` 与 SQL 导出的 `add_foreign_key_statement` 共用该 helper，遇到未知动作返回 `None`，并补充 helper 与生成 SQL 的单测。
+- 新增 `db::sql_guard::ensure_create_trigger`：为 SQLite 触发器定义做结构扫描（跳过注释与引号、统计 `BEGIN` / `CASE` / `END` 深度与 `WHEN` 表达式里的 `CASE`），只接受单条 `CREATE [TEMP] TRIGGER`；`ensure_single_statement` 无法直接用于含内部分号的触发器正文。SQLite 字段重建的索引 / 触发器恢复循环接入该 helper 与 `ensure_create_index`，并补充单测。
+- PostgreSQL `cast_for` 改为只对通过 `is_safe_sql_fragment` 的 `data_type` 生成 `::<类型>`，不安全或找不到字段时返回空串；新增参数转换单测。
+- 全库导出的 MySQL 文件头 / 文件尾改为引用 `MYSQL_DUMP_SQL_MODE_PIN` / `MYSQL_DUMP_SQL_MODE_RESTORE` 常量，固定与恢复 `sql_mode`；新增回归测试验证两条语句能被 `split_sql_script` 正确切分。
+- 新增 `db::mysql::mysql_event_schedule_interval` 与 `MYSQL_EVENT_INTERVAL_FIELDS`，把 `ON SCHEDULE EVERY` 的数值与单位校验从 `mysql_event_ddl` 中抽出；补充合法 / 恶意数值与单位的单测。
+
 ## [0.16.0] - 2026-12-09
 
 ### 新增

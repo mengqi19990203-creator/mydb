@@ -3,6 +3,8 @@ use super::{
 };
 use crate::db::DatabaseDriver;
 use crate::db::driver::rename_ddl_object;
+use crate::db::sql_guard::ensure_create_table_or_view;
+use crate::db::{SqlFragmentDialect, is_safe_sql_fragment};
 use crate::models::{
     ColumnInfo, ConnectionConfig, ForeignKeyInfo, IndexInfo, SchemaApplyProgress,
     SchemaApplyResult,
@@ -555,13 +557,20 @@ pub(crate) fn assemble_diff(
 
     let mut script = String::new();
     script.push_str(&format!(
-        "-- mydb schema diff: {source_label} -> {target_label}\n-- driver: {driver}\n"
+        "-- mydb schema diff: {} -> {}\n-- driver: {}\n",
+        super::comment_text(source_label),
+        super::comment_text(target_label),
+        super::comment_text(driver)
     ));
     for table in &tables {
         if table.sql.is_empty() {
             continue;
         }
-        script.push_str(&format!("\n-- table: {} ({})\n", table.name, table.status));
+        script.push_str(&format!(
+            "\n-- table: {} ({})\n",
+            super::comment_text(&table.name),
+            super::comment_text(&table.status)
+        ));
         for statement in &table.sql {
             script.push_str(statement);
             script.push('\n');
@@ -590,7 +599,7 @@ fn attach_flavor_warning(
     if let Some(warning) =
         super::flavor_warning(&source.driver, &source.flavor, &target.driver, &target.flavor)
     {
-        diff.sql = format!("-- {warning}\n{}", diff.sql);
+        diff.sql = format!("-- {}\n{}", super::comment_text(&warning), diff.sql);
         diff.warnings.push(warning);
     }
 }
@@ -627,12 +636,17 @@ fn compare_table(
     for column in &source.columns {
         match target_columns.get(column.name.as_str()) {
             None => {
-                sql.push(format!(
-                    "ALTER TABLE {} ADD COLUMN {};",
-                    quote(&target.name, driver),
-                    column_definition(column, driver)
-                ));
                 added_columns.push(column.name.clone());
+                match column_definition(column, driver) {
+                    Some(definition) => sql.push(format!(
+                        "ALTER TABLE {} ADD COLUMN {definition};",
+                        quote(&target.name, driver)
+                    )),
+                    None => warnings.push(format!(
+                        "字段 {} 的类型或默认值包含无法安全拼接的内容，未生成 ADD COLUMN 语句，请手动处理",
+                        column.name
+                    )),
+                }
                 if !column.nullable
                     && column
                         .default_value
@@ -699,7 +713,7 @@ fn compare_table(
                             }
                         }
                         None => warnings.push(format!(
-                            "字段 {} 存在差异，当前驱动不能直接修改类型/默认值；请重建表或手动处理",
+                            "字段 {} 存在差异，但当前驱动不能直接修改类型/默认值，或源元数据包含无法安全拼接的内容；请重建表或手动处理",
                             column.name
                         )),
                     }
@@ -807,39 +821,63 @@ fn only_source_table(
     let mut ddl_has_indexes = false;
     let mut ddl_has_foreign_keys = false;
 
-    if ddl.is_empty() {
-        let columns = source
+    // The DDL was read from the source server, which may be compromised or
+    // simply return text the schema-sync executor would run on another
+    // connection. Only a single CREATE TABLE / VIEW statement may be used
+    // verbatim; anything else falls back to the validated metadata path.
+    let raw_ddl_usable = if ddl.is_empty() {
+        false
+    } else {
+        match ensure_create_table_or_view(ddl, driver) {
+            Ok(()) => true,
+            Err(error) => {
+                warnings.push(format!(
+                    "源 DDL 未通过安全检查（{error}），已改为按字段生成基础建表语句"
+                ));
+                false
+            }
+        }
+    };
+
+    if !raw_ddl_usable {
+        let definitions = source
             .columns
             .iter()
             .map(|column| column_definition(column, driver))
-            .collect::<Vec<_>>()
-            .join(",\n  ");
-        sql.push(format!(
-            "CREATE TABLE {} (\n  {}\n);",
-            quote(&table_name, driver),
-            columns
-        ));
-        warnings.push("源 DDL 不可用，已按字段生成基础建表语句（不含主键约束）".to_string());
+            .collect::<Option<Vec<_>>>();
+        if let Some(definitions) = definitions {
+            sql.push(format!(
+                "CREATE TABLE {} (\n  {}\n);",
+                quote(&table_name, driver),
+                definitions.join(",\n  ")
+            ));
+            warnings.push("源 DDL 不可用，已按字段生成基础建表语句（不含主键约束）".to_string());
 
-        if options.include_indexes {
-            for index in source.indexes.iter().filter(|index| usable_index(index)) {
-                sql.push(create_index_sql(driver, &table_name, index));
-                added_indexes.push(index.name.clone());
-            }
-        }
-        if options.include_foreign_keys {
-            for foreign_key in &source.foreign_keys {
-                match add_foreign_key_sql(driver, &table_name, foreign_key) {
-                    Some(statement) => {
-                        sql.push(statement);
-                        added_foreign_keys.push(foreign_key.name.clone());
-                    }
-                    None => warnings.push(format!(
-                        "外键 {} 无法通过 ALTER 添加（SQLite 需重建表）",
-                        foreign_key.name
-                    )),
+            if options.include_indexes {
+                for index in source.indexes.iter().filter(|index| usable_index(index)) {
+                    sql.push(create_index_sql(driver, &table_name, index));
+                    added_indexes.push(index.name.clone());
                 }
             }
+            if options.include_foreign_keys {
+                for foreign_key in &source.foreign_keys {
+                    match add_foreign_key_sql(driver, &table_name, foreign_key) {
+                        Some(statement) => {
+                            sql.push(statement);
+                            added_foreign_keys.push(foreign_key.name.clone());
+                        }
+                        None => warnings.push(format!(
+                            "外键 {} 无法通过 ALTER 添加（SQLite 需重建表，或外键元数据含无法安全拼接的内容），请手动处理",
+                            foreign_key.name
+                        )),
+                    }
+                }
+            }
+        } else {
+            warnings.push(
+                "源字段元数据包含无法安全拼接的类型或默认值，已跳过自动建表语句，请手动处理"
+                    .to_string(),
+            );
         }
     } else {
         let ddl = if target_name.is_some_and(|name| name != source.name) {
@@ -1114,21 +1152,22 @@ fn add_foreign_key_sql(driver: &str, table: &str, foreign_key: &ForeignKeyInfo) 
         .map(|column| quote(column, driver))
         .collect::<Vec<_>>()
         .join(", ");
+    // Referential actions come from server metadata (`information_schema`), so
+    // only the SQL-standard values may be written into the statement. Anything
+    // else would be spliced in verbatim and could append further SQL.
+    let on_delete = super::canonical_fk_action(&foreign_key.on_delete)?;
+    let on_update = super::canonical_fk_action(&foreign_key.on_update)?;
     let mut statement = format!(
         "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {} ({referenced_columns})",
         quote(table, driver),
         quote(&foreign_key.name, driver),
         quote(&foreign_key.referenced_table, driver)
     );
-    if !foreign_key.on_delete.trim().is_empty()
-        && !foreign_key.on_delete.eq_ignore_ascii_case("NO ACTION")
-    {
-        statement.push_str(&format!(" ON DELETE {}", foreign_key.on_delete));
+    if on_delete != "NO ACTION" {
+        statement.push_str(&format!(" ON DELETE {on_delete}"));
     }
-    if !foreign_key.on_update.trim().is_empty()
-        && !foreign_key.on_update.eq_ignore_ascii_case("NO ACTION")
-    {
-        statement.push_str(&format!(" ON UPDATE {}", foreign_key.on_update));
+    if on_update != "NO ACTION" {
+        statement.push_str(&format!(" ON UPDATE {on_update}"));
     }
     statement.push(';');
     Some(statement)
@@ -1207,7 +1246,7 @@ fn compare_foreign_keys(
                         added.push(foreign_key.name.clone());
                     }
                     None => warnings.push(format!(
-                        "外键 {}（{}）在目标缺失；SQLite 无法通过 ALTER 添加，需重建表或手动处理",
+                        "外键 {}（{}）在目标缺失；SQLite 无法通过 ALTER 添加，或外键元数据含无法安全拼接的内容，需重建表或手动处理",
                         foreign_key.name,
                         foreign_key.columns.join(", ")
                     )),
@@ -1238,7 +1277,7 @@ fn compare_foreign_keys(
                                 ));
                             } else {
                                 warnings.push(format!(
-                                    "外键 {} 定义不同，已生成删除语句；当前驱动无法自动添加，请手动重建",
+                                    "外键 {} 定义不同，已生成删除语句；当前驱动无法自动添加或外键元数据不安全，请手动重建",
                                     foreign_key.name
                                 ));
                             }
@@ -1294,22 +1333,42 @@ fn quote(name: &str, driver: &str) -> String {
     }
 }
 
-fn column_definition(column: &ColumnInfo, driver: &str) -> String {
-    let mut sql = format!("{} {}", quote(&column.name, driver), column.data_type);
+fn fragment_dialect(driver: &str) -> SqlFragmentDialect {
+    match driver {
+        "mysql" => SqlFragmentDialect::MySql,
+        "sqlite" => SqlFragmentDialect::Sqlite,
+        _ => SqlFragmentDialect::Postgres,
+    }
+}
+
+/// Builds a column definition from source metadata. Type and default text is
+/// spliced into DDL, so return `None` instead of executable SQL when the source
+/// server reports something that could escape the definition.
+fn column_definition(column: &ColumnInfo, driver: &str) -> Option<String> {
+    let dialect = fragment_dialect(driver);
+    let data_type = column.data_type.trim();
+    if !is_safe_sql_fragment(data_type, dialect) {
+        return None;
+    }
+    let mut sql = format!("{} {}", quote(&column.name, driver), data_type);
     if !column.nullable {
         sql.push_str(" NOT NULL");
     }
     if let Some(default) = column.default_value.as_deref() {
-        if !default.trim().is_empty() {
+        let default = default.trim();
+        if !default.is_empty() {
             let value = if driver == "mysql" {
-                mysql_default_literal(default, &column.data_type)
+                mysql_default_literal(default, data_type)?
             } else {
+                if !is_safe_sql_fragment(default, dialect) {
+                    return None;
+                }
                 default.to_string()
             };
             sql.push_str(&format!(" DEFAULT {value}"));
         }
     }
-    sql
+    Some(sql)
 }
 
 fn suggested_change_sql(driver: &str, table: &str, source: &ColumnInfo) -> Option<String> {
@@ -1318,12 +1377,15 @@ fn suggested_change_sql(driver: &str, table: &str, source: &ColumnInfo) -> Optio
     match driver {
         "mysql" => Some(format!(
             "ALTER TABLE {table_ref} MODIFY COLUMN {};",
-            column_definition(source, "mysql")
+            column_definition(source, "mysql")?
         )),
         "postgres" => {
+            let data_type = source.data_type.trim();
+            if !is_safe_sql_fragment(data_type, SqlFragmentDialect::Postgres) {
+                return None;
+            }
             let mut statements = vec![format!(
-                "ALTER TABLE {table_ref} ALTER COLUMN {column_ref} TYPE {} USING {column_ref}::{};",
-                source.data_type, source.data_type
+                "ALTER TABLE {table_ref} ALTER COLUMN {column_ref} TYPE {data_type} USING {column_ref}::{data_type};"
             )];
             statements.push(format!(
                 "ALTER TABLE {table_ref} ALTER COLUMN {column_ref} {};",
@@ -1337,6 +1399,9 @@ fn suggested_change_sql(driver: &str, table: &str, source: &ColumnInfo) -> Optio
             statements.push(if default.is_empty() {
                 format!("ALTER TABLE {table_ref} ALTER COLUMN {column_ref} DROP DEFAULT;")
             } else {
+                if !is_safe_sql_fragment(default, SqlFragmentDialect::Postgres) {
+                    return None;
+                }
                 format!("ALTER TABLE {table_ref} ALTER COLUMN {column_ref} SET DEFAULT {default};")
             });
             Some(statements.join("\n"))
@@ -1357,10 +1422,10 @@ fn yes_no(value: bool) -> &'static str {
     if value { "是" } else { "否" }
 }
 
-fn mysql_default_literal(value: &str, data_type: &str) -> String {
+fn mysql_default_literal(value: &str, data_type: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Some(String::new());
     }
     let upper = trimmed.to_ascii_uppercase();
     if upper == "NULL"
@@ -1372,12 +1437,14 @@ fn mysql_default_literal(value: &str, data_type: &str) -> String {
         || upper == "UUID()"
         || (trimmed.starts_with('(') && trimmed.ends_with(')'))
     {
-        return trimmed.to_string();
+        return is_safe_sql_fragment(trimmed, SqlFragmentDialect::MySql)
+            .then(|| trimmed.to_string());
     }
     if (trimmed.starts_with('\'') && trimmed.ends_with('\''))
         || (upper.starts_with("B'") && trimmed.ends_with('\''))
     {
-        return trimmed.to_string();
+        return is_safe_sql_fragment(trimmed, SqlFragmentDialect::MySql)
+            .then(|| trimmed.to_string());
     }
 
     let numeric_type = [
@@ -1399,10 +1466,13 @@ fn mysql_default_literal(value: &str, data_type: &str) -> String {
     .iter()
     .any(|kind| data_type.trim().to_ascii_uppercase().starts_with(kind));
     if numeric_type && trimmed.parse::<f64>().is_ok() {
-        return trimmed.to_string();
+        return Some(trimmed.to_string());
     }
 
-    format!("'{}'", trimmed.replace('\\', "\\\\").replace('\'', "''"))
+    Some(format!(
+        "'{}'",
+        trimmed.replace('\\', "\\\\").replace('\'', "''")
+    ))
 }
 
 #[cfg(test)]
@@ -1759,12 +1829,152 @@ mod tests {
 
     #[test]
     fn quotes_mysql_string_defaults() {
-        assert_eq!(mysql_default_literal("abc", "varchar(10)"), "'abc'");
         assert_eq!(
-            mysql_default_literal("CURRENT_TIMESTAMP", "datetime"),
-            "CURRENT_TIMESTAMP"
+            mysql_default_literal("abc", "varchar(10)").as_deref(),
+            Some("'abc'")
         );
-        assert_eq!(mysql_default_literal("0", "int"), "0");
-        assert_eq!(mysql_default_literal("O'Reilly", "text"), "'O''Reilly'");
+        assert_eq!(
+            mysql_default_literal("CURRENT_TIMESTAMP", "datetime").as_deref(),
+            Some("CURRENT_TIMESTAMP")
+        );
+        assert_eq!(mysql_default_literal("0", "int").as_deref(), Some("0"));
+        assert_eq!(
+            mysql_default_literal("O'Reilly", "text").as_deref(),
+            Some("'O''Reilly'")
+        );
+    }
+
+    #[test]
+    fn hostile_source_ddl_falls_back_to_metadata() {
+        // A compromised source server can return more than one statement from
+        // SHOW CREATE TABLE; the sync text must not carry it to the target.
+        let source = table(
+            "users",
+            "CREATE TABLE users (id INTEGER); DROP TABLE victim; --",
+            vec![column("id", "INTEGER", false, false, false, None)],
+            0,
+        );
+        let diff = only_source_table(&source, "sqlite", DiffOptions::ALL, None);
+        assert_eq!(diff.sql.len(), 1);
+        assert!(diff.sql[0].starts_with("CREATE TABLE \"users\""));
+        assert!(!diff.sql[0].contains("victim"));
+        assert!(
+            diff.warnings
+                .iter()
+                .any(|warning| warning.contains("未通过安全检查"))
+        );
+    }
+
+    #[test]
+    fn hostile_foreign_key_action_never_reaches_generated_sql() {
+        // information_schema returns ON DELETE / ON UPDATE as raw text; only the
+        // SQL-standard actions may be spliced into generated ALTER TABLE SQL.
+        let mut source = table(
+            "orders",
+            "",
+            vec![column("id", "INTEGER", false, false, false, None)],
+            0,
+        );
+        source.foreign_keys.push(ForeignKeyInfo {
+            name: "fk_customer".to_string(),
+            columns: vec!["customer_id".to_string()],
+            referenced_table: "customers".to_string(),
+            referenced_columns: vec!["id".to_string()],
+            on_delete: "CASCADE; DROP TABLE victim; --".to_string(),
+            on_update: "CASCADE".to_string(),
+        });
+        assert_eq!(
+            add_foreign_key_sql("mysql", "orders", &source.foreign_keys[0]),
+            None
+        );
+
+        let diff = only_source_table(&source, "mysql", DiffOptions::ALL, None);
+        assert!(!diff.sql.iter().any(|sql| sql.contains("victim")));
+        assert!(
+            diff.warnings
+                .iter()
+                .any(|warning| warning.contains("无法安全拼接"))
+        );
+
+        source.foreign_keys[0].on_delete = "set null".to_string();
+        source.foreign_keys[0].on_update = String::new();
+        assert_eq!(
+            add_foreign_key_sql("mysql", "orders", &source.foreign_keys[0]).as_deref(),
+            Some(
+                "ALTER TABLE `orders` ADD CONSTRAINT `fk_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE SET NULL;"
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_metadata_that_escapes_generated_ddl() {
+        let hostile_type = column(
+            "evil",
+            "INT); DROP TABLE victim; --",
+            true,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(column_definition(&hostile_type, "mysql"), None);
+        assert_eq!(suggested_change_sql("mysql", "t", &hostile_type), None);
+        assert_eq!(suggested_change_sql("postgres", "t", &hostile_type), None);
+
+        let hostile_default = column(
+            "evil",
+            "INT",
+            true,
+            false,
+            false,
+            Some("0); DROP TABLE victim; --"),
+        );
+        // MySQL defaults are re-quoted, so statement separators and comment
+        // markers end up inside a string literal and cannot run. PostgreSQL
+        // keeps raw expressions, so the same metadata must fail closed.
+        assert_eq!(
+            column_definition(&hostile_default, "mysql").as_deref(),
+            Some("`evil` INT DEFAULT '0); DROP TABLE victim; --'")
+        );
+        assert_eq!(column_definition(&hostile_default, "postgres"), None);
+        assert_eq!(
+            suggested_change_sql("postgres", "t", &hostile_default),
+            None
+        );
+
+        let mysql_injection = column(
+            "evil",
+            "INT",
+            true,
+            false,
+            false,
+            Some("CURRENT_TIMESTAMP); DROP TABLE victim; --"),
+        );
+        assert_eq!(column_definition(&mysql_injection, "mysql"), None);
+
+        let enum_type = column(
+            "state",
+            "enum('new','done')",
+            false,
+            false,
+            false,
+            Some("'new'"),
+        );
+        assert_eq!(
+            column_definition(&enum_type, "mysql").as_deref(),
+            Some("`state` enum('new','done') NOT NULL DEFAULT 'new'")
+        );
+
+        let array_default = column(
+            "tags",
+            "text[]",
+            true,
+            false,
+            false,
+            Some("'{}'::text[]"),
+        );
+        assert_eq!(
+            column_definition(&array_default, "postgres").as_deref(),
+            Some("\"tags\" text[] DEFAULT '{}'::text[]")
+        );
     }
 }

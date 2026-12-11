@@ -620,6 +620,10 @@ function markdownText(input: CopyInput): string {
     cellText(value)
       .replaceAll("\\", "\\\\")
       .replaceAll("|", "\\|")
+      .replaceAll("[", "\\[")
+      .replaceAll("]", "\\]")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
       .replace(/\r?\n/g, "<br>");
   const names = input.columns.map((column) => escape(column.name));
   const lines = [

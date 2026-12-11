@@ -41,6 +41,9 @@ futures-util = "0.3"
 rust_xlsxwriter = "0.104.0"
 percent-encoding = "2.3"
 calamine = { version = "0.38.0", features = ["dates"] }
+# Used only to inspect an .xlsx central directory before calamine expands it
+# (decompression-bomb guard). calamine already depends on the same crate.
+zip = { version = "9.8.2", default-features = false }
 mongodb = "3.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 tar = "0.4"

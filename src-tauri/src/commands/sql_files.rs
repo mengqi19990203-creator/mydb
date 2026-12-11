@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -122,14 +123,22 @@ pub fn read_sql_file(path: String) -> Result<SqlFileContent, String> {
         return Err("文件路径不能为空".to_string());
     }
     let file_path = Path::new(&path);
-    let metadata = fs::metadata(file_path).map_err(|error| format!("打开文件失败：{error}"))?;
+    // Open once and bound the read, so the file cannot be swapped for a larger
+    // one between the size check and the read.
+    let file = fs::File::open(file_path).map_err(|error| format!("打开文件失败：{error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("打开文件失败：{error}"))?;
     if !metadata.is_file() {
         return Err("只能打开普通文件".to_string());
     }
     if metadata.len() > MAX_SQL_FILE_BYTES {
         return Err("文件超过 5 MB，无法在编辑器中打开".to_string());
     }
-    let bytes = fs::read(file_path).map_err(|error| format!("读取文件失败：{error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SQL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取文件失败：{error}"))?;
     if bytes.len() as u64 > MAX_SQL_FILE_BYTES {
         return Err("文件超过 5 MB，无法在编辑器中打开".to_string());
     }

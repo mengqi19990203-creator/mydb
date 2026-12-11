@@ -1,4 +1,5 @@
 use crate::db::query::is_read_query;
+use crate::db::sql_guard::ensure_create_table_or_view;
 use crate::db::{DatabaseDriver, DatabaseSession};
 use crate::models::{
     ColumnInfo, ColumnValue, ConnectionConfig, DatabaseObjects, ForeignKeyInfo, IndexInfo,
@@ -1649,6 +1650,8 @@ impl DatabaseDriver for MySqlDriver {
         let database = self.current_database().await;
         let replacement = qualified_identifier(&database, target_name);
         let ddl = super::driver::rename_ddl_object(&ddl, &replacement)?;
+        // SHOW CREATE VIEW is server-provided text; a single CREATE VIEW only.
+        ensure_create_table_or_view(&ddl, "mysql")?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
             .execute(&self.pool)
             .await
@@ -1927,6 +1930,45 @@ fn qualified_identifier(database: &str, name: &str) -> String {
     format!("{}.{}", quote_identifier(database), quote_identifier(name))
 }
 
+/// Interval units accepted by `CREATE EVENT ... ON SCHEDULE EVERY n unit`.
+const MYSQL_EVENT_INTERVAL_FIELDS: &[&str] = &[
+    "YEAR",
+    "QUARTER",
+    "MONTH",
+    "WEEK",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+    "YEAR_MONTH",
+    "DAY_HOUR",
+    "DAY_MINUTE",
+    "DAY_SECOND",
+    "HOUR_MINUTE",
+    "HOUR_SECOND",
+    "MINUTE_SECOND",
+];
+
+/// `interval_value` / `interval_field` are server metadata that get spliced
+/// into the generated `CREATE EVENT` without quotes. A hostile or broken
+/// server could return `1; DROP TABLE victim; --`, so only a plain unsigned
+/// integer and one of the documented interval units are accepted; anything
+/// else fails the export instead of being written to the dump.
+fn mysql_event_schedule_interval(value: &str, field: &str) -> Result<String, String> {
+    let value = value.trim();
+    let field = field.trim().to_ascii_uppercase();
+    if value.is_empty() || field.is_empty() {
+        return Ok("EVERY 1 DAY".to_string());
+    }
+    if value.len() > 20 || value.parse::<u64>().is_err() {
+        return Err(format!("事件调度间隔数值无效，无法安全导出: {value}"));
+    }
+    if !MYSQL_EVENT_INTERVAL_FIELDS.contains(&field.as_str()) {
+        return Err(format!("事件调度间隔单位无效，无法安全导出: {field}"));
+    }
+    Ok(format!("EVERY {value} {field}"))
+}
+
 /// OceanBase (and some compatible servers) do not implement
 /// `SHOW CREATE EVENT`; rebuild an approximate DDL from information_schema.
 async fn mysql_event_ddl(pool: &MySqlPool, database: &str, name: &str) -> Result<String, String> {
@@ -1960,7 +2002,7 @@ async fn mysql_event_ddl(pool: &MySqlPool, database: &str, name: &str) -> Result
         if value.is_empty() || field.is_empty() {
             "EVERY 1 DAY".to_string()
         } else {
-            let mut clause = format!("EVERY {value} {field}");
+            let mut clause = mysql_event_schedule_interval(&value, &field)?;
             let starts = text(5);
             if !starts.is_empty() {
                 clause.push_str(&format!(" STARTS '{}'", literal(&starts)));
@@ -2297,6 +2339,37 @@ mod tests {
                 mysql_dump_expression(&column("value", data_type), true);
             assert!(!expression.contains("QUOTE"), "{expression}");
             assert_eq!(mode, DumpLiteral::Sql, "{expression}");
+        }
+    }
+
+    #[test]
+    fn event_schedule_interval_rejects_injected_metadata() {
+        // information_schema.events values are spliced into CREATE EVENT
+        // unquoted; only a plain integer and a documented unit are allowed.
+        assert_eq!(
+            mysql_event_schedule_interval("5", "day").as_deref(),
+            Ok("EVERY 5 DAY")
+        );
+        assert_eq!(
+            mysql_event_schedule_interval(" 2 ", "HOUR_MINUTE").as_deref(),
+            Ok("EVERY 2 HOUR_MINUTE")
+        );
+        assert_eq!(
+            mysql_event_schedule_interval("", "DAY").as_deref(),
+            Ok("EVERY 1 DAY")
+        );
+        for (value, field) in [
+            ("1; DROP TABLE victim; --", "DAY"),
+            ("1", "DAY; DROP TABLE victim; --"),
+            ("1 DAY", "DAY"),
+            ("-1", "DAY"),
+            ("0x10", "DAY"),
+            ("1", "FORTNIGHT"),
+        ] {
+            assert!(
+                mysql_event_schedule_interval(value, field).is_err(),
+                "{value} / {field} must be rejected"
+            );
         }
     }
 

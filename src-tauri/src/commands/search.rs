@@ -25,12 +25,10 @@ fn cell(result: &QueryResult, row: usize, column: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Escape a search term for a single-quoted SQL literal and a LIKE pattern.
-/// MySQL treats backslash as an escape character by default, so a raw `\'`
-/// would terminate the literal early and let the rest of the term become SQL;
-/// doubling backslashes first keeps the term inside the string. PostgreSQL is
-/// safe with default settings but is escaped the same way for servers running
-/// with `standard_conforming_strings = off`.
+/// Escape a search term for a MySQL single-quoted literal. MySQL treats
+/// backslash as an escape character by default, so a raw `\'` would terminate
+/// the literal early and let the rest of the term become SQL; doubling
+/// backslashes first keeps the term inside the string.
 fn escape(pattern: &str) -> String {
     pattern
         .replace('\0', "")
@@ -38,9 +36,20 @@ fn escape(pattern: &str) -> String {
         .replace('\'', "''")
 }
 
+/// Full literal for a `%term%` LIKE pattern. PostgreSQL uses an E-string,
+/// whose backslash handling does not depend on `standard_conforming_strings`.
+fn like_literal(query: &str, driver: &str) -> String {
+    let pattern = format!("%{query}%");
+    if driver == "postgres" {
+        crate::db::postgres_string_literal(&pattern.replace('\0', ""))
+    } else {
+        format!("'{}'", escape(&pattern))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::escape;
+    use super::{escape, like_literal};
 
     #[test]
     fn escapes_quotes_and_backslashes() {
@@ -48,6 +57,16 @@ mod tests {
         assert_eq!(escape("o'brien"), "o''brien");
         assert_eq!(escape("\\' OR 1=1 -- "), "\\\\'' OR 1=1 -- ");
         assert_eq!(escape("a\0b"), "ab");
+    }
+
+    #[test]
+    fn postgres_like_literal_cannot_be_escaped_by_backslash() {
+        assert_eq!(like_literal("users", "postgres"), "E'%users%'");
+        assert_eq!(
+            like_literal("a\\'; DROP TABLE t; --", "postgres"),
+            "E'%a\\\\''; DROP TABLE t; --%'"
+        );
+        assert_eq!(like_literal("o'brien", "mysql"), "'%o''brien%'");
     }
 }
 
@@ -70,7 +89,7 @@ pub async fn search_scope_objects(
         return Err("Redis 不支持对象搜索".to_string());
     }
     let driver = driver_for(&app, &state, &connection_id).await?;
-    let pattern = escape(query);
+    let pattern = like_literal(query, &config.driver);
     let mut hits = Vec::new();
 
     // Vendor-internal schemas are not user data; hide them from global object
@@ -104,7 +123,7 @@ pub async fn search_scope_objects(
                 &format!(
                     "SELECT table_schema, table_name, table_type \
                      FROM information_schema.tables \
-                     WHERE table_name LIKE '%{pattern}%' \
+                     WHERE table_name LIKE {pattern} \
                        AND table_schema NOT IN ({excluded_schemas}) \
                      ORDER BY table_schema, table_name LIMIT 120"
                 ),
@@ -134,7 +153,7 @@ pub async fn search_scope_objects(
                 &format!(
                     "SELECT routine_schema, routine_name, routine_type \
                      FROM information_schema.routines \
-                     WHERE routine_name LIKE '%{pattern}%' \
+                     WHERE routine_name LIKE {pattern} \
                        AND routine_schema NOT IN ({excluded_schemas}) \
                      LIMIT 60"
                 ),
@@ -162,7 +181,7 @@ pub async fn search_scope_objects(
                 &format!(
                     "SELECT table_schema, table_name, column_name \
                      FROM information_schema.columns \
-                     WHERE column_name LIKE '%{pattern}%' \
+                     WHERE column_name LIKE {pattern} \
                        AND table_schema NOT IN ({excluded_schemas}) \
                      ORDER BY table_schema, table_name, ordinal_position LIMIT 120"
                 ),
@@ -187,7 +206,7 @@ pub async fn search_scope_objects(
                 &format!(
                     "SELECT n.nspname, c.relname, c.relkind::text \
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE c.relname ILIKE '%{pattern}%' \
+                     WHERE c.relname ILIKE {pattern} \
                        {pg_schema_filter} \
                      ORDER BY n.nspname, c.relname LIMIT 120"
                 ),
@@ -215,7 +234,7 @@ pub async fn search_scope_objects(
                 &format!(
                     "SELECT n.nspname, p.proname, p.prokind::text \
                      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-                     WHERE p.proname ILIKE '%{pattern}%' \
+                     WHERE p.proname ILIKE {pattern} \
                        {pg_schema_filter} \
                      LIMIT 60"
                 ),
@@ -230,7 +249,7 @@ pub async fn search_scope_objects(
                     &format!(
                         "SELECT n.nspname, p.proname, 'f' AS prokind \
                          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-                         WHERE p.proname ILIKE '%{pattern}%' \
+                         WHERE p.proname ILIKE {pattern} \
                            {pg_schema_filter} \
                          LIMIT 60"
                     ),
@@ -259,7 +278,7 @@ pub async fn search_scope_objects(
                      FROM pg_attribute a \
                      JOIN pg_class c ON c.oid = a.attrelid \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE a.attname ILIKE '%{pattern}%' AND a.attnum > 0 AND NOT a.attisdropped \
+                     WHERE a.attname ILIKE {pattern} AND a.attnum > 0 AND NOT a.attisdropped \
                        {pg_schema_filter} \
                      ORDER BY n.nspname, c.relname, a.attnum LIMIT 120"
                 ),

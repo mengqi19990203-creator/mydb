@@ -116,20 +116,26 @@ pub fn sql_literal(driver: &str, value: &Value) -> Result<String, String> {
             }
         }
         Value::Number(number) => number.to_string(),
-        Value::String(text) => format!("'{}'", escape_string(text, driver)),
+        Value::String(text) => string_literal(text, driver),
         Value::Array(_) | Value::Object(_) => {
             return Err("条件批量更新只支持标量值".to_string());
         }
     })
 }
 
-fn escape_string(text: &str, driver: &str) -> String {
+fn string_literal(text: &str, driver: &str) -> String {
+    if driver == "postgres" {
+        // E-string: unlike a plain literal it is not affected by
+        // `standard_conforming_strings = off`, where `\'` would escape the
+        // closing quote.
+        return crate::db::postgres_string_literal(&text.replace('\0', ""));
+    }
     let text = if driver == "mysql" {
         text.replace('\\', "\\\\").replace('\0', "\\0")
     } else {
         text.replace('\0', "")
     };
-    text.replace('\'', "''")
+    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// SET targets must exist, must not be primary keys / identity columns, and
@@ -285,7 +291,14 @@ mod tests {
         assert_eq!(sql_literal("sqlite", &Value::from(42)).expect("number"), "42");
         assert_eq!(
             sql_literal("postgres", &Value::String("O'Reilly".into())).expect("escape"),
-            "'O''Reilly'"
+            "E'O''Reilly'"
+        );
+        // A trailing backslash must not escape the closing quote on servers
+        // running with `standard_conforming_strings = off`.
+        assert_eq!(
+            sql_literal("postgres", &Value::String("a\\'; DROP TABLE t; --".into()))
+                .expect("pg escape"),
+            "E'a\\\\''; DROP TABLE t; --'"
         );
         assert_eq!(
             sql_literal("mysql", &Value::String("a\\b".into())).expect("mysql escape"),

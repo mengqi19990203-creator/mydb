@@ -330,10 +330,19 @@ export function compareSummaryLines(
   baselineName: string,
   targetName: string,
 ): string[] {
+  // The summary is copied as TSV; key/label text comes from column names and
+  // must both stay on one row and not become a spreadsheet formula.
+  const formulaGuard = loadCsvFormulaGuard();
+  const cell = (value: string) =>
+    guardFormulaText(
+      value.replace(/[\t\r\n]+/g, " "),
+      value,
+      formulaGuard,
+    );
   return [
-    `基准\t${baselineName}`,
-    `目标\t${targetName}`,
-    `键\t${outcome.keyLabel}${outcome.rowMode === "row" ? "（顺序敏感）" : ""}`,
+    `基准\t${cell(baselineName)}`,
+    `目标\t${cell(targetName)}`,
+    `键\t${cell(outcome.keyLabel)}${outcome.rowMode === "row" ? "（顺序敏感）" : ""}`,
     `基准行数\t${outcome.summary.baselineRows}`,
     `目标行数\t${outcome.summary.targetRows}`,
     `新增\t${outcome.summary.added}`,
@@ -351,12 +360,14 @@ export function compareSummaryMarkdown(
   baselineName: string,
   targetName: string,
 ): string {
+  const cell = (value: string) =>
+    value.replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
   return [
     "| 项目 | 值 |",
     "| --- | --- |",
-    `| 基准 | ${baselineName} |`,
-    `| 目标 | ${targetName} |`,
-    `| 键 | ${outcome.keyLabel}${outcome.rowMode === "row" ? "（顺序敏感）" : ""} |`,
+    `| 基准 | ${cell(baselineName)} |`,
+    `| 目标 | ${cell(targetName)} |`,
+    `| 键 | ${cell(outcome.keyLabel)}${outcome.rowMode === "row" ? "（顺序敏感）" : ""} |`,
     `| 基准行数 | ${outcome.summary.baselineRows} |`,
     `| 目标行数 | ${outcome.summary.targetRows} |`,
     `| 新增 | ${outcome.summary.added} |`,

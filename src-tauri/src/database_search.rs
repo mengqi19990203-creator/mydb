@@ -589,7 +589,9 @@ mod tests {
         let (where_clause, searchable) =
             build_table_search_conditions("postgres", &columns, " 42 ").expect("conditions");
 
-        assert!(where_clause.contains(r#"LOWER(CAST("name" AS TEXT)) LIKE '%42%' ESCAPE '~'"#));
+        assert!(
+            where_clause.contains(r#"LOWER(CAST("name" AS TEXT)) LIKE E'%42%' ESCAPE '~'"#)
+        );
         assert!(where_clause.contains(r#""id" = 42"#));
         assert!(where_clause.contains(" OR "));
         assert_eq!(searchable, names(&["name", "id"]));
@@ -658,7 +660,7 @@ mod tests {
         );
         assert_eq!(
             filter,
-            r#""id" = 7 AND "tenant" = 2 AND "region" = 'eu'"#
+            r#""id" = 7 AND "tenant" = 2 AND "region" = E'eu'"#
         );
 
         let no_pk = vec![
@@ -672,7 +674,7 @@ mod tests {
             &row[4..],
             &names(&["name", "city"]),
         );
-        assert_eq!(filter, r#""name" = 'Alice' AND "city" = 'SH'"#);
+        assert_eq!(filter, r#""name" = E'Alice' AND "city" = E'SH'"#);
 
         let null_row = vec![Value::Null];
         let filter = build_search_result_where(
@@ -776,8 +778,8 @@ mod tests {
                 .unwrap();
 
         assert!(queries.columns.contains("pg_catalog.pg_attribute"));
-        assert!(queries.columns.contains("n.nspname = 'public'"));
-        assert!(queries.columns.contains("LOWER(a.attname::text) LIKE '%mail%'"));
+        assert!(queries.columns.contains("n.nspname = E'public'"));
+        assert!(queries.columns.contains("LOWER(a.attname::text) LIKE E'%mail%'"));
         assert!(queries.columns.contains("pg_description"));
         assert!(queries.columns.contains("LIMIT 100"));
         assert!(queries.table_comments.contains("LOWER(c.relname::text) LIKE"));

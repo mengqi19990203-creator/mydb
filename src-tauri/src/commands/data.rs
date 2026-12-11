@@ -519,9 +519,16 @@ impl PendingExportFile {
     }
 
     fn create(&self) -> Result<std::fs::File, String> {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Table data can contain production records; other local users must
+        // not be able to read the temporary file while it is being written.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
             .open(&self.temp)
             .map_err(|error| format!("创建文件失败: {error}"))
     }
@@ -609,6 +616,11 @@ async fn export_stream(
             writer
                 .flush()
                 .map_err(|error| format!("写入 CSV 失败: {error}"))?;
+            writer
+                .get_ref()
+                .get_ref()
+                .sync_all()
+                .map_err(|error| format!("写入 CSV 失败: {error}"))?;
             drop(writer);
             pending.commit()?;
             Ok(count)
@@ -650,6 +662,9 @@ async fn export_stream(
                 .map_err(|error| format!("写入 JSON 失败: {error}"))?;
             out.flush()
                 .map_err(|error| format!("写入 JSON 失败: {error}"))?;
+            out.get_ref()
+                .sync_all()
+                .map_err(|error| format!("写入 JSON 失败: {error}"))?;
             drop(out);
             pending.commit()?;
             Ok(count)
@@ -664,7 +679,7 @@ async fn export_stream(
                 .map(|column| export_identifier(&column.name, mysql))
                 .collect::<Vec<_>>()
                 .join(", ");
-            writeln!(out, "-- mydb export: {name}")
+            writeln!(out, "-- mydb export: {}", super::comment_text(name))
                 .map_err(|error| format!("写入 SQL 失败: {error}"))?;
             if kind != "table" {
                 writeln!(
@@ -685,7 +700,7 @@ async fn export_stream(
                     }
                     let values = row
                         .iter()
-                        .map(|value| sql_literal(value, mysql))
+                        .map(|value| sql_literal(value, database_kind))
                         .collect::<Vec<_>>()
                         .join(", ");
                     writeln!(
@@ -697,6 +712,9 @@ async fn export_stream(
                 })
                 .await?;
             out.flush()
+                .map_err(|error| format!("写入 SQL 失败: {error}"))?;
+            out.get_ref()
+                .sync_all()
                 .map_err(|error| format!("写入 SQL 失败: {error}"))?;
             drop(out);
             pending.commit()?;
@@ -1212,7 +1230,7 @@ fn export_identifier(name: &str, mysql: bool) -> String {
     }
 }
 
-fn sql_literal(value: &Value, mysql: bool) -> String {
+fn sql_literal(value: &Value, driver: &str) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Bool(flag) => {
@@ -1223,18 +1241,23 @@ fn sql_literal(value: &Value, mysql: bool) -> String {
             }
         }
         Value::Number(number) => number.to_string(),
-        Value::String(text) => format!("'{}'", escape_sql_string(text, mysql)),
-        other => format!("'{}'", escape_sql_string(&other.to_string(), mysql)),
+        Value::String(text) => sql_string_literal(text, driver),
+        other => sql_string_literal(&other.to_string(), driver),
     }
 }
 
-fn escape_sql_string(text: &str, mysql: bool) -> String {
-    let text = if mysql {
+fn sql_string_literal(text: &str, driver: &str) -> String {
+    if driver == "postgres" {
+        // E-string: a plain literal ending in `\` would escape the closing
+        // quote when the server runs with `standard_conforming_strings = off`.
+        return crate::db::postgres_string_literal(&text.replace('\0', ""));
+    }
+    let text = if driver == "mysql" {
         text.replace('\\', "\\\\").replace('\0', "\\0")
     } else {
         text.replace('\0', "")
     };
-    text.replace('\'', "''")
+    format!("'{}'", text.replace('\'', "''"))
 }
 
 #[cfg(test)]
@@ -1243,16 +1266,27 @@ mod tests {
 
     #[test]
     fn formats_sql_literals() {
-        assert_eq!(sql_literal(&Value::Null, false), "NULL");
-        assert_eq!(sql_literal(&Value::Bool(true), false), "TRUE");
-        assert_eq!(sql_literal(&Value::from(42), false), "42");
+        assert_eq!(sql_literal(&Value::Null, "sqlite"), "NULL");
+        assert_eq!(sql_literal(&Value::Bool(true), "sqlite"), "TRUE");
+        assert_eq!(sql_literal(&Value::from(42), "sqlite"), "42");
         assert_eq!(
-            sql_literal(&Value::String("O'Reilly".to_string()), false),
+            sql_literal(&Value::String("O'Reilly".to_string()), "sqlite"),
             "'O''Reilly'"
         );
         assert_eq!(
-            sql_literal(&Value::String("a\\b".to_string()), true),
+            sql_literal(&Value::String("a\\b".to_string()), "mysql"),
             "'a\\\\b'"
+        );
+        assert_eq!(
+            sql_literal(&Value::String("O'Reilly".to_string()), "postgres"),
+            "E'O''Reilly'"
+        );
+        assert_eq!(
+            sql_literal(
+                &Value::String("a\\'; DROP TABLE t; --".to_string()),
+                "postgres"
+            ),
+            "E'a\\\\''; DROP TABLE t; --'"
         );
     }
 

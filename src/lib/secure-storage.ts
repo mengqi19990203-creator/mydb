@@ -27,7 +27,8 @@ function toBase64(bytes: Uint8Array): string {
 
 /**
  * Fetches the at-rest encryption key from the Rust side. Call once before
- * mounting the app; failures fall back to plaintext so the app stays usable.
+ * mounting the app. If it fails, writes fail closed (see `secureSetItem`)
+ * rather than silently downgrading sensitive values to plaintext.
  */
 export function initSecureStorage(): Promise<void> {
   if (!initPromise) {
@@ -102,25 +103,27 @@ export function secureGetItem(storageKey: string): string | null {
 }
 
 /**
- * Encrypts and stores a value. Returns false when storage is unavailable or
- * when an encrypted value exists but the key is missing; in the latter case the
- * old ciphertext is left untouched so a later launch can still read it.
+ * Encrypts and stores a value. Returns false when the key is unavailable or
+ * encryption fails: writing plaintext would silently downgrade the at-rest
+ * protection documented in SECURITY.md. Existing ciphertext is left untouched
+ * so a later launch can still read it.
  */
 export function secureSetItem(storageKey: string, value: string): boolean {
+  // Fail closed: without the key there is no safe way to persist the value.
+  if (!key) return false;
   const raw = readRaw(storageKey);
-  if (raw !== null && raw.startsWith(PREFIX) && !key) return false;
   // A different key (for example after a keychain reset) cannot read the old
   // value. Keep one copy before overwriting so the data is not silently lost.
-  if (raw !== null && raw.startsWith(PREFIX) && key && decrypt(raw) === null) {
+  if (raw !== null && raw.startsWith(PREFIX) && decrypt(raw) === null) {
     try {
       window.localStorage.setItem(`${storageKey}.undecryptable`, raw);
     } catch {
       // Best effort; storage may be full.
     }
   }
-  const payload = key ? encrypt(value) : null;
-  if (key && payload === null) return false;
-  return writeRaw(storageKey, payload ?? value);
+  const payload = encrypt(value);
+  if (payload === null) return false;
+  return writeRaw(storageKey, payload);
 }
 
 export function secureRemoveItem(storageKey: string): void {

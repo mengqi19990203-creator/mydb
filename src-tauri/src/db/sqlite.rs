@@ -1,4 +1,7 @@
 use crate::db::query::is_read_query;
+use crate::db::sql_guard::{
+    ensure_create_index, ensure_create_table_or_view, ensure_create_trigger,
+};
 use crate::db::{DatabaseDriver, DatabaseSession};
 use crate::models::{
     ColumnInfo, ColumnValue, ForeignKeyInfo, IndexInfo, QueryResult, TableInfo, TableRows,
@@ -364,6 +367,9 @@ impl DatabaseDriver for SqliteDriver {
             let temp = format!("__mydb_rebuild_{nanos}");
             let temp_ref = quote_identifier(&temp);
             let temp_ddl = super::driver::rename_ddl_object(&rewritten, &temp_ref)?;
+            // The DDL comes from sqlite_master, which a modified database file
+            // can forge; only a single CREATE TABLE / VIEW statement may run.
+            ensure_create_table_or_view(&temp_ddl, "sqlite")?;
 
             sqlx::raw_sql(sqlx::AssertSqlSafe(temp_ddl))
                 .execute(&mut *connection)
@@ -395,6 +401,17 @@ impl DatabaseDriver for SqliteDriver {
             .map_err(|error| format!("重命名临时表失败: {error}"))?;
 
             for (kind, sql) in objects {
+                // The definitions come from sqlite_master, which a modified
+                // database file can forge (`CREATE TRIGGER ... END; DROP TABLE
+                // victim; --`). raw_sql runs every statement in the string, so
+                // each one must be exactly the object kind it claims to be.
+                match kind.as_str() {
+                    "index" => ensure_create_index(&sql, "sqlite")?,
+                    "trigger" => ensure_create_trigger(&sql)?,
+                    other => {
+                        return Err(format!("未知的数据库对象类型，无法安全恢复: {other}"));
+                    }
+                }
                 sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
                     .execute(&mut *connection)
                     .await
@@ -1065,6 +1082,7 @@ impl DatabaseDriver for SqliteDriver {
     async fn duplicate_table(&self, source: &str, target: &str) -> Result<(), String> {
         let ddl = self.object_ddl("table", source).await?;
         let ddl = super::driver::rename_ddl_object(&ddl, &quote_identifier(target))?;
+        ensure_create_table_or_view(&ddl, "sqlite")?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
             .execute(&self.pool)
             .await
@@ -1105,6 +1123,7 @@ impl DatabaseDriver for SqliteDriver {
                 &quote_identifier(&new_index_name),
                 &quote_identifier(target),
             )?;
+            ensure_create_index(&ddl, "sqlite")?;
             if let Err(error) = sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
                 .execute(&self.pool)
                 .await
@@ -1124,6 +1143,7 @@ impl DatabaseDriver for SqliteDriver {
     async fn duplicate_view(&self, source: &str, target: &str) -> Result<(), String> {
         let ddl = self.object_ddl("view", source).await?;
         let ddl = super::driver::rename_ddl_object(&ddl, &quote_identifier(target))?;
+        ensure_create_table_or_view(&ddl, "sqlite")?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
             .execute(&self.pool)
             .await
@@ -1462,6 +1482,21 @@ fn strip_sqlite_null_and_default(suffix: &str) -> String {
     result.trim().to_string()
 }
 
+/// The DEFAULT clause is an expression and cannot be quoted wholesale, so
+/// validate the text before splicing it into CREATE TABLE. Rejecting statement
+/// separators, SQL comments, unbalanced quotes/parentheses and top-level commas
+/// means the value cannot escape the column definition (a hostile server could
+/// otherwise return a default such as `0); DROP TABLE victim; --`).
+fn validate_sqlite_default_expression(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("默认值不能为空".to_string());
+    }
+    if !super::is_safe_sql_fragment(value, super::SqlFragmentDialect::Sqlite) {
+        return Err("默认值包含分号、注释、未闭合引号或不匹配的括号".to_string());
+    }
+    Ok(())
+}
+
 fn rewrite_sqlite_column(
     ddl: &str,
     column: &str,
@@ -1469,6 +1504,13 @@ fn rewrite_sqlite_column(
     nullable: bool,
     default_value: Option<&str>,
 ) -> Result<String, String> {
+    let new_type = new_type.trim();
+    if new_type.is_empty() {
+        return Err("字段类型不能为空".to_string());
+    }
+    if new_type.contains('\0') {
+        return Err("字段类型包含无效字符".to_string());
+    }
     let (open, close) =
         sqlite_table_body(ddl).ok_or_else(|| "无法解析表定义中的字段列表".to_string())?;
     let ranges = split_sqlite_definitions(ddl, open + 1, close)?;
@@ -1525,7 +1567,12 @@ fn rewrite_sqlite_column(
         }
 
         let remaining = strip_sqlite_null_and_default(suffix);
-        let mut rebuilt = format!("{} {}", &inner[..name_end], new_type);
+        // Declared types are free-form in SQLite and come from UI/metadata, so
+        // emit the whole type as one quoted identifier. SQLite keeps the
+        // affinity rules and PRAGMA table_info reports the dequoted text, but a
+        // value like `INTEGER); DROP TABLE victim; --` can no longer close the
+        // column definition.
+        let mut rebuilt = format!("{} {}", &inner[..name_end], quote_identifier(new_type));
         if !remaining.is_empty() {
             rebuilt.push(' ');
             rebuilt.push_str(&remaining);
@@ -1534,6 +1581,8 @@ fn rewrite_sqlite_column(
             rebuilt.push_str(" NOT NULL");
         }
         if let Some(default) = default_value {
+            let default = default.trim();
+            validate_sqlite_default_expression(default)?;
             rebuilt.push_str(" DEFAULT ");
             rebuilt.push_str(default);
         }
@@ -2978,6 +3027,114 @@ mod tests {
             .expect("rows");
         assert_eq!(rows.rows.len(), 1);
         assert_eq!(rows.rows[0][1], json!(null));
+    }
+
+    #[tokio::test]
+    async fn rebuild_column_quotes_hostile_type_instead_of_executing_it() {
+        let (_dir, driver) = test_driver().await;
+        driver
+            .execute("CREATE TABLE victim (id INTEGER)", 1000)
+            .await
+            .expect("create victim");
+        driver
+            .execute("CREATE TABLE items (id INTEGER, qty TEXT)", 1000)
+            .await
+            .expect("create table");
+        driver
+            .execute("INSERT INTO victim (id) VALUES (7)", 1000)
+            .await
+            .expect("insert victim");
+        driver
+            .execute("INSERT INTO items (id, qty) VALUES (1, '5')", 1000)
+            .await
+            .expect("insert item");
+
+        driver
+            .rebuild_column(
+                "items",
+                "qty",
+                "qty",
+                "INTEGER); DROP TABLE victim; --",
+                true,
+                None,
+            )
+            .await
+            .expect("hostile type must be stored as a quoted type, not executed");
+
+        let victim = driver
+            .execute("SELECT id FROM victim", 100)
+            .await
+            .expect("victim must still exist");
+        assert_eq!(victim.rows.len(), 1);
+        let structure = driver.table_structure("items").await.expect("structure");
+        let qty = structure
+            .columns
+            .iter()
+            .find(|column| column.name == "qty")
+            .expect("qty column");
+        assert_eq!(qty.data_type, "INTEGER); DROP TABLE victim; --");
+        let rows = driver
+            .read_rows("items", 10, 0, None, None, None)
+            .await
+            .expect("rows");
+        assert_eq!(rows.rows[0][1], json!(5));
+    }
+
+    #[tokio::test]
+    async fn rebuild_column_rejects_default_that_escapes_the_column_definition() {
+        let (_dir, driver) = test_driver().await;
+        driver
+            .execute("CREATE TABLE victim (id INTEGER)", 1000)
+            .await
+            .expect("create victim");
+        driver
+            .execute("CREATE TABLE items (id INTEGER, qty TEXT DEFAULT '0')", 1000)
+            .await
+            .expect("create table");
+
+        for default in [
+            "0); DROP TABLE victim; --",
+            "0 -- comment",
+            "0, other TEXT",
+            "'unterminated",
+            "(1",
+        ] {
+            let error = driver
+                .rebuild_column("items", "qty", "qty", "TEXT", true, Some(default))
+                .await
+                .expect_err("unsafe default must be rejected");
+            assert!(
+                error.contains("默认值"),
+                "unexpected error for {default}: {error}"
+            );
+            let victim = driver
+                .execute("SELECT id FROM victim", 100)
+                .await
+                .expect("victim must still exist");
+            assert_eq!(victim.rows.len(), 0);
+        }
+
+        driver
+            .rebuild_column(
+                "items",
+                "qty",
+                "qty",
+                "TEXT",
+                true,
+                Some("(strftime('%s', 'now'))"),
+            )
+            .await
+            .expect("function default inside parentheses is allowed");
+        let structure = driver.table_structure("items").await.expect("structure");
+        let qty = structure
+            .columns
+            .iter()
+            .find(|column| column.name == "qty")
+            .expect("qty column");
+        assert!(qty
+            .default_value
+            .as_deref()
+            .is_some_and(|value| value.contains("strftime")));
     }
 
     #[tokio::test]

@@ -97,8 +97,26 @@ fn validate_job(app: &AppHandle, job: &BackupJob) -> Result<(), String> {
     }
 
     std::fs::create_dir_all(dir).map_err(|error| format!("创建备份目录失败: {error}"))?;
-    let probe = dir.join(format!(".mydb-backup-test-{}", std::process::id()));
-    std::fs::write(&probe, b"mydb").map_err(|error| format!("备份目录不可写: {error}"))?;
+    // The probe lives in a directory the backup will be written to, which may
+    // be shared or synced. Use an unpredictable name and `create_new` so a
+    // pre-planted symlink cannot redirect this write to another file.
+    let probe = dir.join(format!(
+        ".mydb-backup-test-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut probe_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|error| format!("备份目录不可写: {error}"))?;
+    {
+        use std::io::Write;
+        probe_file
+            .write_all(b"mydb")
+            .map_err(|error| format!("备份目录不可写: {error}"))?;
+    }
+    drop(probe_file);
     let _ = std::fs::remove_file(&probe);
     Ok(())
 }

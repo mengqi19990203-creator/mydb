@@ -141,6 +141,44 @@ pub(crate) fn next_run_string(schedule: &BackupSchedule) -> Option<String> {
     next_run(schedule, Local::now()).map(|value| value.to_rfc3339())
 }
 
+/// Windows treats `:` as an alternate-data-stream separator and a handful of
+/// names (`CON`, `NUL`, `COM1`, …) as devices even with an extension. A backup
+/// template containing them must not turn the output path into a device or
+/// ADS write; the file stays inside the chosen directory either way.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn sanitize_windows_filename(name: &str) -> String {
+    let mut cleaned: String = name
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect();
+    while cleaned.ends_with(' ') || cleaned.ends_with('.') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or(&cleaned)
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
 /// Expands the filename template. Path separators and `..` are removed so a
 /// template cannot escape the chosen output directory.
 pub(crate) fn render_filename(
@@ -162,6 +200,8 @@ pub(crate) fn render_filename(
         .filter(|character| !matches!(character, '/' | '\\' | '\0'))
         .collect();
     let cleaned = cleaned.replace("..", "_").trim().to_string();
+    #[cfg(windows)]
+    let cleaned = sanitize_windows_filename(&cleaned);
     let cleaned = if cleaned.is_empty() {
         format!("mydb-backup-{}.sql", now.format("%Y%m%d-%H%M%S"))
     } else {
@@ -241,6 +281,17 @@ mod tests {
         assert!(!name.contains('/'));
         assert!(!name.contains(".."));
         assert!(name.ends_with(".sql"));
+    }
+
+    #[test]
+    fn sanitizes_windows_reserved_names_and_ads_colons() {
+        assert_eq!(sanitize_windows_filename("CON"), "_CON");
+        assert_eq!(sanitize_windows_filename("com1.sql"), "_com1.sql");
+        assert_eq!(sanitize_windows_filename("lpt9.dump.sql"), "_lpt9.dump.sql");
+        assert_eq!(sanitize_windows_filename("a:b?.sql"), "a_b_.sql");
+        assert_eq!(sanitize_windows_filename("plain.sql"), "plain.sql");
+        assert_eq!(sanitize_windows_filename("name. "), "name");
+        assert_eq!(sanitize_windows_filename(":::"), "___");
     }
 
     #[test]

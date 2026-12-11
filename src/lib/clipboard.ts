@@ -103,7 +103,13 @@ export function scheduleClipboardClear(text: string, seconds = 60): void {
           await writeClipboard("");
         }
       } catch {
-        // 读取或清空失败时静默放弃，不影响用户操作。
+        // 读取失败时无法确认剪贴板是否已被替换。含密码文本不能无限期留在
+        // 剪贴板里，因此宁可清空；清空也失败时只能放弃。
+        try {
+          await writeClipboard("");
+        } catch {
+          // 清空失败，忽略以免影响用户操作。
+        }
       }
     })();
   }, Math.max(1, seconds) * 1000);

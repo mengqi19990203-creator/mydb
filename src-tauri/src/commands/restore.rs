@@ -27,6 +27,8 @@ use uuid::Uuid;
 const MAX_BATCH_SIZE: u32 = 5_000;
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const DUMP_FORMAT: &str = "mydb-mongo-dump";
+const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_DUMP_LINE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn load_config(app: &AppHandle, connection_id: &str) -> Result<ConnectionConfig, String> {
     storage::load_connections(app)?
@@ -643,7 +645,10 @@ pub async fn backup_sqlite_database(
     if target_path.trim().is_empty() {
         return Err("备份文件路径不能为空".to_string());
     }
-    if target.exists() {
+    // `exists()` follows symlinks and reports false for a dangling link, which
+    // `VACUUM INTO` would then create through. Reject any existing directory
+    // entry, including symlinks.
+    if fs::symlink_metadata(&target).is_ok() {
         return Err("目标文件已存在，请换一个文件名".to_string());
     }
     if let Some(parent) = target.parent() {
@@ -673,15 +678,42 @@ fn replace_database_file(source: &Path, target: &Path) -> Result<(), String> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "数据库路径无效".to_string())?;
-    let temp = target.with_file_name(format!(".{file_name}.mydb-restore.tmp"));
-    let _ = fs::remove_file(&temp);
-    fs::copy(source, &temp).map_err(|error| format!("复制数据库文件失败: {error}"))?;
-    #[cfg(windows)]
-    let _ = fs::remove_file(target);
-    fs::rename(&temp, target).map_err(|error| {
+    // A deterministic temp name lets another local process pre-create the file
+    // (or a symlink) and receive the database copy. Use a random name and
+    // `create_new`, then copy the bytes ourselves so the source permissions are
+    // not inherited by the restored database file.
+    let temp = target.with_file_name(format!(
+        ".{file_name}.mydb-restore-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let result = (|| -> Result<(), String> {
+        let mut input = File::open(source).map_err(|error| format!("读取恢复源失败: {error}"))?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options
+            .open(&temp)
+            .map_err(|error| format!("复制数据库文件失败: {error}"))?;
+        std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("复制数据库文件失败: {error}"))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("写入数据库文件失败: {error}"))?;
+        drop(output);
+        #[cfg(windows)]
+        let _ = fs::remove_file(target);
+        fs::rename(&temp, target).map_err(|error| format!("替换数据库文件失败: {error}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&temp);
-        format!("替换数据库文件失败: {error}")
-    })
+    }
+    result
 }
 
 fn remove_sqlite_sidecars(path: &Path) {
@@ -759,7 +791,13 @@ async fn run_sqlite_restore(
         .and_then(|name| name.to_str())
         .unwrap_or("database.db");
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let safety = live.with_file_name(format!("{file_name}.mydb-safety-{stamp}.db"));
+    // `VACUUM INTO` follows a symlink that points at a not-yet-existing file,
+    // so the safety copy must not use a predictable second-granularity name
+    // that another local process could pre-plant in the database directory.
+    let safety = live.with_file_name(format!(
+        "{file_name}.mydb-safety-{stamp}-{}.db",
+        Uuid::new_v4()
+    ));
 
     let driver = match driver_for(app, state, &config.id).await {
         Ok(driver) => driver,
@@ -935,9 +973,14 @@ fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
 
 fn read_dump_manifest(directory: &Path) -> Result<DumpManifest, String> {
     let mut raw = String::new();
-    open_read_nofollow(&directory.join("manifest.json"))
-        .and_then(|mut file| file.read_to_string(&mut raw))
+    let file = open_read_nofollow(&directory.join("manifest.json"))
         .map_err(|error| format!("读取 MongoDB 备份清单失败: {error}"))?;
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|error| format!("读取 MongoDB 备份清单失败: {error}"))?;
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("MongoDB 备份清单超过 10 MB 上限".to_string());
+    }
     let manifest: DumpManifest =
         serde_json::from_str(&raw).map_err(|error| format!("解析 MongoDB 备份清单失败: {error}"))?;
     if manifest.format != DUMP_FORMAT {
@@ -1077,10 +1120,17 @@ pub async fn dump_mongo_database(
         let file_path = directory.join(&file_name);
         // create_new refuses to follow a pre-planted symlink: the backup
         // directory is required to be empty, so a fresh file always works.
+        // Dump files contain full collection data, so restrict them to the
+        // current user instead of the default umask-derived mode.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
         let mut writer = BufWriter::new(
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            options
                 .open(&file_path)
                 .map_err(|error| format!("创建 {} 失败: {error}", file_path.display()))?,
         );
@@ -1125,6 +1175,10 @@ pub async fn dump_mongo_database(
         writer
             .flush()
             .map_err(|error| format!("写入 {} 失败: {error}", file_path.display()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|error| format!("写入 {} 失败: {error}", file_path.display()))?;
         documents += written;
         collections.push(DumpCollection {
             name: name.clone(),
@@ -1159,12 +1213,21 @@ pub async fn dump_mongo_database(
         uuid::Uuid::new_v4().simple()
     ));
     {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&temp)
             .map_err(|error| format!("写入 MongoDB 备份清单失败: {error}"))?;
         file.write_all(raw.as_bytes())
+            .map_err(|error| format!("写入 MongoDB 备份清单失败: {error}"))?;
+        // The manifest lists collection names and counts; flush it to disk
+        // before the rename so a crash cannot leave an empty manifest behind.
+        file.sync_all()
             .map_err(|error| format!("写入 MongoDB 备份清单失败: {error}"))?;
     }
     fs::rename(&temp, &manifest_path)
@@ -1272,7 +1335,7 @@ async fn run_mongo_restore(
         }
 
         let file_path = directory.join(&collection_info.file);
-        let reader = BufReader::new(
+        let mut reader = BufReader::new(
             open_read_nofollow(&file_path)
                 .map_err(|error| format!("打开 {} 失败: {error}", file_path.display()))?,
         );
@@ -1280,16 +1343,45 @@ async fn run_mongo_restore(
         let mut position = 0u64;
         let mut inserted = 0u64;
         let mut line_error: Option<String> = None;
+        let mut line_buffer = Vec::new();
 
-        for line in reader.lines() {
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 status = "cancelled".to_string();
                 break;
             }
-            let line = match line {
-                Ok(line) => line,
+            // Read a single line with a hard cap instead of `lines()`, which
+            // would buffer an arbitrarily long line from an untrusted dump.
+            line_buffer.clear();
+            let read = match reader
+                .by_ref()
+                .take(MAX_DUMP_LINE_BYTES + 1)
+                .read_until(b'\n', &mut line_buffer)
+            {
+                Ok(read) => read,
                 Err(error) => {
                     line_error = Some(format!("读取 {} 失败: {error}", file_path.display()));
+                    break;
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            if line_buffer.len() as u64 > MAX_DUMP_LINE_BYTES {
+                line_error = Some(format!(
+                    "集合 {} 第 {} 条文档超过 16 MB 上限",
+                    collection_info.name,
+                    position + 1
+                ));
+                break;
+            }
+            let line = match std::str::from_utf8(&line_buffer) {
+                Ok(line) => line,
+                Err(_) => {
+                    line_error = Some(format!(
+                        "读取 {} 失败: 文件不是有效的 UTF-8",
+                        file_path.display()
+                    ));
                     break;
                 }
             };
@@ -1300,7 +1392,7 @@ async fn run_mongo_restore(
                 position += 1;
                 continue;
             }
-            let value: Value = match serde_json::from_str(&line) {
+            let value: Value = match serde_json::from_str(line) {
                 Ok(value) => value,
                 Err(error) => {
                     line_error = Some(format!(

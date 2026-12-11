@@ -1,4 +1,4 @@
-use super::{AppState, driver_for};
+use super::{AppState, comment_line, driver_for};
 use crate::db::DatabaseDriver;
 use crate::models::{
     DatabaseExportFailure, DatabaseExportOptions, DatabaseExportProgress, DatabaseExportSummary,
@@ -17,6 +17,20 @@ use tauri::{AppHandle, Emitter, State};
 
 const MAX_INSERT_BYTES: usize = 1_000_000;
 const FATAL_PREFIX: &str = "__mydb_export_fatal__:";
+
+/// MySQL text values in the logical dump carry backslash escapes: table rows
+/// are quoted server-side with `QUOTE()` (or `mysql_quote_literal` on
+/// OceanBase), and `SHOW CREATE` output was produced under the source
+/// server's sql_mode. Those escapes only round-trip when the importing
+/// session does not run with `NO_BACKSLASH_ESCAPES`; otherwise `\'` is a
+/// literal backslash followed by a closing quote, and a single hostile row
+/// value can turn the rest of the dump into executable SQL. Save the session
+/// mode, pin the dump mode (keeping zero auto-increment values intact), and
+/// restore the previous mode at the end of the file — the same approach
+/// mysqldump uses.
+const MYSQL_DUMP_SQL_MODE_PIN: &str =
+    "SET @OLD_SQL_MODE=@@SQL_MODE;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n";
+const MYSQL_DUMP_SQL_MODE_RESTORE: &str = "SET SQL_MODE=@OLD_SQL_MODE;\n";
 
 fn fatal_error(message: String) -> String {
     format!("{FATAL_PREFIX}{message}")
@@ -72,11 +86,6 @@ fn ensure_semicolon(statement: &str) -> String {
     }
 }
 
-fn comment_line(text: &str) -> String {
-    let sanitized = text.replace(['\r', '\n'], " ");
-    format!("-- {sanitized}\n")
-}
-
 fn temp_path_for(path: &Path) -> PathBuf {
     let file_name = path
         .file_name()
@@ -88,6 +97,32 @@ fn temp_path_for(path: &Path) -> PathBuf {
         uuid::Uuid::new_v4().simple()
     );
     path.with_file_name(temp_name)
+}
+
+/// Creates a temporary export file that only the current user can read. Export
+/// files can contain full table data, so they must not inherit a permissive
+/// umask (typically 0644).
+fn create_export_file(path: &Path, label: &str) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .map_err(|error| format!("{label}: {error}"))
+}
+
+/// Flushes and fsyncs the temporary file before it is renamed over the target,
+/// so a crash cannot leave a truncated export under the final name.
+fn sync_export_file(out: BufWriter<File>) -> Result<(), String> {
+    let file = out
+        .into_inner()
+        .map_err(|error| format!("刷新导出文件失败: {}", error.error()))?;
+    file.sync_all()
+        .map_err(|error| format!("写入导出文件失败: {error}"))
 }
 
 fn write_text(out: &mut BufWriter<File>, text: &str, bytes: &mut u64) -> Result<(), String> {
@@ -161,19 +196,20 @@ fn add_foreign_key_statement(
         .map(|column| quote(column, driver))
         .collect::<Vec<_>>()
         .join(", ");
+    // Referential actions are server metadata. The exported file is meant to be
+    // executed later, so anything outside the SQL-standard set must be skipped
+    // instead of being written verbatim.
+    let on_delete = super::canonical_fk_action(&foreign_key.on_delete)?;
+    let on_update = super::canonical_fk_action(&foreign_key.on_update)?;
     let mut statement = format!(
         "ALTER TABLE {table_ref} ADD CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {referenced} ({referenced_columns})",
         quote(&foreign_key.name, driver)
     );
-    if !foreign_key.on_delete.trim().is_empty()
-        && !foreign_key.on_delete.eq_ignore_ascii_case("NO ACTION")
-    {
-        statement.push_str(&format!(" ON DELETE {}", foreign_key.on_delete));
+    if on_delete != "NO ACTION" {
+        statement.push_str(&format!(" ON DELETE {on_delete}"));
     }
-    if !foreign_key.on_update.trim().is_empty()
-        && !foreign_key.on_update.eq_ignore_ascii_case("NO ACTION")
-    {
-        statement.push_str(&format!(" ON UPDATE {}", foreign_key.on_update));
+    if on_update != "NO ACTION" {
+        statement.push_str(&format!(" ON UPDATE {on_update}"));
     }
     statement.push(';');
     Some(statement)
@@ -181,7 +217,15 @@ fn add_foreign_key_statement(
 
 fn mysql_routine_definition(ddl: &str) -> String {
     let trimmed = ddl.trim().trim_end_matches(';').trim_end();
-    format!("DELIMITER $$\n{trimmed}$$\nDELIMITER ;\n")
+    // The mysql client splits statements on the delimiter, so a routine body
+    // containing the literal `$$` (for example in a string or comment) would
+    // otherwise terminate the CREATE early and let the rest of the body run
+    // as separate statements. Pick a delimiter that cannot appear in the body.
+    let mut delimiter = format!("$$mydb{}$$", uuid::Uuid::new_v4().simple());
+    while trimmed.contains(&delimiter) {
+        delimiter = format!("$$mydb{}$$", uuid::Uuid::new_v4().simple());
+    }
+    format!("DELIMITER {delimiter}\n{trimmed}{delimiter}\nDELIMITER ;\n")
 }
 
 async fn write_object_ddl(
@@ -336,21 +380,20 @@ fn export_sql_literal(value: &serde_json::Value, driver: &str) -> String {
         serde_json::Value::Null => "NULL".to_string(),
         serde_json::Value::Bool(flag) => if *flag { "TRUE" } else { "FALSE" }.to_string(),
         serde_json::Value::Number(number) => number.to_string(),
-        serde_json::Value::String(text) => {
-            if driver == "mysql" {
-                format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
-            } else {
-                format!("'{}'", text.replace('\u{0}', "").replace('\'', "''"))
-            }
-        }
-        other => {
-            let text = other.to_string();
-            if driver == "mysql" {
-                format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
-            } else {
-                format!("'{}'", text.replace('\'', "''"))
-            }
-        }
+        serde_json::Value::String(text) => export_sql_string(text, driver),
+        other => export_sql_string(&other.to_string(), driver),
+    }
+}
+
+fn export_sql_string(text: &str, driver: &str) -> String {
+    if driver == "mysql" {
+        format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+    } else if driver == "postgres" {
+        // E-string: backslashes stay literal even when the server runs with
+        // `standard_conforming_strings = off`.
+        crate::db::postgres_string_literal(&text.replace('\u{0}', ""))
+    } else {
+        format!("'{}'", text.replace('\u{0}', "").replace('\'', "''"))
     }
 }
 
@@ -484,11 +527,7 @@ pub async fn export_table_rows(
             Ok(total)
         } else {
             let temp = temp_path_for(Path::new(&path));
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(|error| format!("创建导出文件失败: {error}"))?;
+            let file = create_export_file(&temp, "创建导出文件失败")?;
             let mut out = BufWriter::new(file);
             let mut bytes = 0u64;
             let mut rows_written = 0u64;
@@ -604,9 +643,7 @@ pub async fn export_table_rows(
             if format == "json" {
                 write_text(&mut out, "]", &mut bytes)?;
             }
-            out.flush()
-                .map_err(|error| format!("刷新导出文件失败: {error}"))?;
-            drop(out);
+            sync_export_file(out)?;
             if let Err(error) = stream_result {
                 let _ = std::fs::remove_file(&temp);
                 return Err(error);
@@ -814,11 +851,7 @@ async fn export_database_inner(
     object_total: usize,
 ) -> Result<DatabaseExportSummary, String> {
     let _ = std::fs::remove_file(temp_path);
-    let file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(temp_path)
-        .map_err(|error| format!("创建临时导出文件失败: {error}"))?;
+    let file = create_export_file(temp_path, "创建临时导出文件失败")?;
     let mut out = BufWriter::new(file);
     let mut bytes = 0u64;
     let mut rows = 0u64;
@@ -871,6 +904,11 @@ async fn export_database_inner(
 
     match driver_kind {
         "mysql" => {
+            // Text values in this dump carry backslash escapes (see
+            // MYSQL_DUMP_SQL_MODE_PIN), so the importing session's sql_mode
+            // must not include NO_BACKSLASH_ESCAPES. mysqldump pins the mode
+            // the same way and restores it at the end of the file.
+            write_text(&mut out, MYSQL_DUMP_SQL_MODE_PIN, &mut bytes)?;
             write_text(
                 &mut out,
                 "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n",
@@ -1157,13 +1195,20 @@ async fn export_database_inner(
                 match driver.table_structure(&table.name).await {
                     Ok(structure) => {
                         for foreign_key in &structure.foreign_keys {
-                            if let Some(statement) = add_foreign_key_statement(
+                            match add_foreign_key_statement(
                                 driver_kind,
                                 schema,
                                 &table.name,
                                 foreign_key,
                             ) {
-                                write_text(&mut out, &ensure_semicolon(&statement), &mut bytes)?;
+                                Some(statement) => {
+                                    write_text(&mut out, &ensure_semicolon(&statement), &mut bytes)?
+                                }
+                                None => failures.push(DatabaseExportFailure {
+                                    kind: "foreignKey".to_string(),
+                                    name: format!("{}.{}", table.name, foreign_key.name),
+                                    message: "外键字段不完整或引用动作无法安全识别，已跳过导出".to_string(),
+                                }),
                             }
                         }
                     }
@@ -1328,13 +1373,14 @@ async fn export_database_inner(
     }
 
     match driver_kind {
-        "mysql" => write_text(&mut out, "SET FOREIGN_KEY_CHECKS=1;\n", &mut bytes)?,
+        "mysql" => {
+            write_text(&mut out, MYSQL_DUMP_SQL_MODE_RESTORE, &mut bytes)?;
+            write_text(&mut out, "SET FOREIGN_KEY_CHECKS=1;\n", &mut bytes)?;
+        }
         "sqlite" => write_text(&mut out, "PRAGMA foreign_keys=ON;\n", &mut bytes)?,
         _ => {}
     }
-    out.flush()
-        .map_err(|error| format!("刷新导出文件失败: {error}"))?;
-    drop(out);
+    sync_export_file(out)?;
 
     if target.exists() {
         std::fs::remove_file(target).map_err(|error| format!("替换已有导出文件失败: {error}"))?;
@@ -1392,6 +1438,64 @@ mod tests {
 
         assert!(select_export_columns(&all, Some(&[])).is_err());
         assert!(select_export_columns(&all, Some(&["missing".to_string()])).is_err());
+    }
+
+    #[test]
+    fn mysql_routine_delimiter_cannot_be_closed_by_the_body() {
+        let ddl = "CREATE PROCEDURE p()\nBEGIN\n  SELECT '$$';\nEND";
+        let dumped = mysql_routine_definition(ddl);
+        let delimiter = dumped
+            .strip_prefix("DELIMITER ")
+            .and_then(|rest| rest.split('\n').next())
+            .expect("delimiter line")
+            .to_string();
+        assert_ne!(delimiter, "$$");
+        assert!(!ddl.contains(&delimiter));
+        assert_eq!(
+            dumped,
+            format!("DELIMITER {delimiter}\n{ddl}{delimiter}\nDELIMITER ;\n")
+        );
+    }
+
+    #[test]
+    fn mysql_dump_pins_backslash_escape_mode() {
+        // The dump's text literals are only safe to import with backslash
+        // escapes enabled; the pin clears NO_BACKSLASH_ESCAPES and keeps
+        // zero auto-increment values. The footer restores the saved mode.
+        let pin = MYSQL_DUMP_SQL_MODE_PIN.to_ascii_uppercase();
+        assert!(pin.contains("SET @OLD_SQL_MODE=@@SQL_MODE"));
+        assert!(pin.contains("SQL_MODE='NO_AUTO_VALUE_ON_ZERO'"));
+        assert!(!pin.contains("NO_BACKSLASH_ESCAPES"));
+        assert!(MYSQL_DUMP_SQL_MODE_RESTORE.contains("SET SQL_MODE=@OLD_SQL_MODE"));
+
+        // The in-app SQL file runner splits the dump itself, so the pin and
+        // restore must be complete statements it can execute on one session.
+        let script = format!(
+            "{MYSQL_DUMP_SQL_MODE_PIN}INSERT INTO t VALUES ('it\\'s');\n{MYSQL_DUMP_SQL_MODE_RESTORE}"
+        );
+        let statements =
+            crate::db::sql_script::split_sql_script(&script, "mysql").expect("split");
+        assert_eq!(statements.len(), 4);
+        assert_eq!(statements[0].sql, "SET @OLD_SQL_MODE=@@SQL_MODE");
+        assert_eq!(statements[1].sql, "SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO'");
+        assert!(statements[2].sql.starts_with("INSERT INTO t"));
+        assert_eq!(statements[3].sql, "SET SQL_MODE=@OLD_SQL_MODE");
+    }
+
+    #[test]
+    fn export_sql_literal_uses_postgres_escape_strings() {
+        assert_eq!(
+            export_sql_literal(&serde_json::json!("O'Reilly"), "postgres"),
+            "E'O''Reilly'"
+        );
+        assert_eq!(
+            export_sql_literal(&serde_json::json!("a\\'; DROP TABLE t; --"), "postgres"),
+            "E'a\\\\''; DROP TABLE t; --'"
+        );
+        assert_eq!(
+            export_sql_literal(&serde_json::json!("a\\b"), "sqlite"),
+            "'a\\b'"
+        );
     }
 
     use super::*;

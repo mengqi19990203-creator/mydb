@@ -1359,15 +1359,6 @@ pub async fn mongo_upload_gridfs_file(
     filename: Option<String>,
 ) -> Result<crate::models::MongoGridFsFile, String> {
     ensure_writable(&app, &connection_id)?;
-    let metadata = tokio::fs::metadata(&path)
-        .await
-        .map_err(|error| format!("读取待上传文件失败：{error}"))?;
-    if !metadata.is_file() {
-        return Err("上传路径不是文件".to_string());
-    }
-    if metadata.len() > 200 * 1024 * 1024 {
-        return Err("GridFS 上传第一版限制 200 MB".to_string());
-    }
     let name = filename
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -1378,9 +1369,33 @@ pub async fn mongo_upload_gridfs_file(
                 .map(str::to_string)
         })
         .ok_or_else(|| "无法确定文件名".to_string())?;
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|error| format!("读取待上传文件失败：{error}"))?;
+    // Open once and bound the read: checking metadata and then reading by path
+    // leaves a window where the file can be swapped for a much larger one.
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        const MAX_GRIDFS_UPLOAD: u64 = 200 * 1024 * 1024;
+        let file = std::fs::File::open(&path)
+            .map_err(|error| format!("读取待上传文件失败：{error}"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("读取待上传文件失败：{error}"))?;
+        if !metadata.is_file() {
+            return Err("上传路径不是文件".to_string());
+        }
+        if metadata.len() > MAX_GRIDFS_UPLOAD {
+            return Err("GridFS 上传第一版限制 200 MB".to_string());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_GRIDFS_UPLOAD + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("读取待上传文件失败：{error}"))?;
+        if bytes.len() as u64 > MAX_GRIDFS_UPLOAD {
+            return Err("GridFS 上传第一版限制 200 MB".to_string());
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|error| format!("读取待上传文件失败：{error}"))??;
     let client = client_for(&app, &state, &connection_id).await?;
     let bucket = gridfs_bucket(&client, database.trim(), &bucket);
     let mut stream = bucket
@@ -1420,16 +1435,20 @@ pub async fn mongo_download_gridfs_file(
     let client = client_for(&app, &state, &connection_id).await?;
     let bucket = gridfs_bucket(&client, database.trim(), &bucket);
     let id = json_to_bson(&id)?;
-    let mut stream = bucket
+    let stream = bucket
         .open_download_stream(id)
         .await
         .map_err(|error| format!("打开 GridFS 文件失败：{error}"))?;
+    // Bound the read before buffering: reading to end first and checking the
+    // length lets a huge GridFS object exhaust memory before the cap is seen.
+    const MAX_GRIDFS_DOWNLOAD: u64 = 500 * 1024 * 1024;
     let mut bytes = Vec::new();
     stream
+        .take(MAX_GRIDFS_DOWNLOAD + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| format!("读取 GridFS 文件失败：{error}"))?;
-    if bytes.len() > 500 * 1024 * 1024 {
+    if bytes.len() as u64 > MAX_GRIDFS_DOWNLOAD {
         return Err("GridFS 下载第一版限制 500 MB".to_string());
     }
     // Write through a temporary file and rename it over the destination, so a
