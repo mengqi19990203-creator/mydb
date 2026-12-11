@@ -2,6 +2,14 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import * as api from "../lib/api";
+import ExportMaskEditor from "./ExportMaskEditor.vue";
+import {
+  loadExportMask,
+  maskExportRows,
+  maskRuleIssue,
+  saveExportMask,
+  type ExportMaskRule,
+} from "../lib/export-mask";
 import {
   buildExportContent,
   columnNameIssue,
@@ -17,6 +25,7 @@ const props = defineProps<{
   snapshot: ResultExportSnapshot | null;
   driver: Driver;
   filenamePrefix?: string;
+  connectionId?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -30,6 +39,19 @@ const tableName = ref("");
 const sheetName = ref("QueryResult");
 const error = ref("");
 const writing = ref(false);
+const maskRules = ref<ExportMaskRule[]>([]);
+const maskEnabled = ref(false);
+
+const maskedSnapshot = computed<ResultExportSnapshot | null>(() => {
+  const snapshot = props.snapshot;
+  if (!snapshot || !maskEnabled.value || !maskRules.value.length) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    rows: maskExportRows(snapshot.columns, snapshot.rows, maskRules.value),
+  };
+});
 
 const columnIssue = computed(() =>
   props.snapshot ? columnNameIssue(props.snapshot.columns) : "",
@@ -47,6 +69,10 @@ const disabledReason = computed(() => {
   if (!props.snapshot) return "没有可导出的结果";
   if (!rowsCount.value) return "结果为空";
   if (writing.value) return "正在写入文件…";
+  if (maskEnabled.value) {
+    const issue = maskRuleIssue(props.snapshot.columns, maskRules.value);
+    if (issue) return issue;
+  }
   if (
     (format.value === "json" || format.value === "sql") &&
     columnIssue.value
@@ -76,6 +102,19 @@ function reset() {
   sheetName.value = "QueryResult";
   error.value = "";
   writing.value = false;
+  const snapshot = props.snapshot;
+  if (snapshot && props.connectionId) {
+    const state = loadExportMask(
+      props.connectionId,
+      null,
+      snapshot.columns,
+    );
+    maskRules.value = state.rules;
+    maskEnabled.value = state.enabled;
+  } else {
+    maskRules.value = [];
+    maskEnabled.value = false;
+  }
 }
 
 function close() {
@@ -93,13 +132,21 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 async function submit() {
-  if (!props.snapshot || !canExport.value) return;
+  const snapshot = maskedSnapshot.value;
+  if (!props.snapshot || !snapshot || !canExport.value) return;
   error.value = "";
+
+  if (props.connectionId) {
+    saveExportMask(props.connectionId, null, props.snapshot.columns, {
+      enabled: maskEnabled.value,
+      rules: maskRules.value,
+    });
+  }
 
   let content = "";
   if (format.value !== "xlsx") {
     try {
-      content = buildExportContent(format.value, props.snapshot, {
+      content = buildExportContent(format.value, snapshot, {
         withHeader: withHeader.value,
         table: tableName.value.trim(),
         driver: props.driver,
@@ -138,8 +185,8 @@ async function submit() {
   try {
     if (format.value === "xlsx") {
       const summary = await api.exportQueryResultXlsx(
-        props.snapshot.columns,
-        props.snapshot.rows,
+        snapshot.columns,
+        snapshot.rows,
         path,
         sheetName.value.trim() || "QueryResult",
         withHeader.value,
@@ -147,7 +194,7 @@ async function submit() {
       emit("exported", summary.path, summary.rows);
     } else {
       await api.writeTextFile(path, content);
-      emit("exported", path, props.snapshot.rows.length);
+      emit("exported", path, snapshot.rows.length);
     }
     emit("close");
   } catch (reason) {
@@ -243,6 +290,15 @@ onBeforeUnmount(() => {
           spellcheck="false"
         />
       </div>
+
+      <ExportMaskEditor
+        v-if="snapshot"
+        v-model:rules="maskRules"
+        v-model:enabled="maskEnabled"
+        :columns="snapshot.columns"
+        :rows="snapshot.rows"
+        :disabled="writing"
+      />
 
       <p class="result-export-hint">
         显示格式不会写入导出文件：CSV / JSON / XLSX / Markdown / SQL INSERT 均使用原始值。

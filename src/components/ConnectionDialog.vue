@@ -60,6 +60,9 @@ const form = reactive<{
   mongoAuthSource: string;
   mongoUriMode: boolean;
   mongoUri: string;
+  redisMode: "standalone" | "cluster" | "sentinel";
+  redisNodes: string;
+  redisSentinelMaster: string;
   sslMode: SslMode;
   sslCaPath: string;
   sslClientCertPath: string;
@@ -93,6 +96,9 @@ const form = reactive<{
   mongoAuthSource: "admin",
   mongoUriMode: false,
   mongoUri: "",
+  redisMode: "standalone",
+  redisNodes: "",
+  redisSentinelMaster: "",
   sslMode: "disabled",
   sslCaPath: "",
   sslClientCertPath: "",
@@ -403,6 +409,12 @@ watch(
       form.mongoAuthSource = editing.mongoAuthSource || "admin";
       form.mongoUriMode = editing.mongoUriMode ?? false;
       form.mongoUri = editing.mongoUri ?? "";
+      form.redisMode =
+        editing.redisMode === "cluster" || editing.redisMode === "sentinel"
+          ? editing.redisMode
+          : "standalone";
+      form.redisNodes = editing.redisNodes ?? "";
+      form.redisSentinelMaster = editing.redisSentinelMaster ?? "";
       form.sslMode = editing.sslMode;
       form.sslCaPath = editing.sslCaPath ?? "";
       form.sslClientCertPath = editing.sslClientCertPath ?? "";
@@ -427,6 +439,9 @@ watch(
       );
       mongoUriDirty.value = false;
       if (form.mongoUriMode) form.sshEnabled = false;
+      if (form.driver === "redis" && form.redisMode !== "standalone") {
+        form.sshEnabled = false;
+      }
     } else {
       form.id = "";
       form.name = "";
@@ -443,6 +458,9 @@ watch(
       form.mongoAuthSource = "admin";
       form.mongoUriMode = false;
       form.mongoUri = "";
+      form.redisMode = "standalone";
+      form.redisNodes = "";
+      form.redisSentinelMaster = "";
       // Encrypt remote MySQL / PostgreSQL connections when the server
       // supports TLS; fall back automatically when it does not. Redis and
       // MongoDB TLS stays opt-in because their UI only offers strict modes.
@@ -529,6 +547,9 @@ function modeFieldsSnapshot(): string {
     mongoAuthSource: form.mongoAuthSource,
     sslMode: form.sslMode,
     mongoUri: form.mongoUri,
+    redisMode: form.redisMode,
+    redisNodes: form.redisNodes,
+    redisSentinelMaster: form.redisSentinelMaster,
   });
 }
 
@@ -549,6 +570,53 @@ function setMongoUriMode(next: boolean) {
     form.mongoUri = props.editing.mongoUri;
   }
   modeSnapshot.value = modeFieldsSnapshot();
+}
+
+function setRedisMode(next: "standalone" | "cluster" | "sentinel") {
+  if (form.redisMode === next) return;
+  if (
+    modeSnapshot.value &&
+    modeFieldsSnapshot() !== modeSnapshot.value &&
+    !window.confirm("切换 Redis 拓扑会清空当前方式的未保存输入。继续切换？")
+  ) {
+    return;
+  }
+  form.redisMode = next;
+  testMessage.value = "";
+  if (next === "standalone") {
+    form.redisNodes = "";
+    form.redisSentinelMaster = "";
+  } else {
+    // Cluster / Sentinel take a seed list; seed it from the host / port that
+    // is already filled in so users do not retype the first node.
+    if (!form.redisNodes.trim() && form.host.trim()) {
+      form.redisNodes = `${form.host.trim()}:${Number(form.port) || 6379}`;
+    }
+    form.sshEnabled = false;
+    if (next === "cluster") form.database = "0";
+  }
+  modeSnapshot.value = modeFieldsSnapshot();
+}
+
+function redisNodesIssue(): string | null {
+  const raw = form.redisNodes.trim();
+  if (!raw) return "请至少填写一个节点（host:port，每行一个）";
+  for (const line of raw.split(/[\s,;]+/)) {
+    const node = line.trim();
+    if (!node) continue;
+    const address = node.replace(/^rediss?:\/\//i, "").replace(/\/.*$/, "");
+    const hostPart = address.includes("@")
+      ? address.slice(address.lastIndexOf("@") + 1)
+      : address;
+    const match = /^\[([^\]]+)\]:(\d+)$/.exec(hostPart) ??
+      /^([^:]+):(\d+)$/.exec(hostPart);
+    if (!match) return `节点格式应为 host:port：${node}`;
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return `节点端口无效：${node}`;
+    }
+  }
+  return null;
 }
 
 function uriHasSecret(uri: string): boolean {
@@ -625,6 +693,13 @@ onBeforeUnmount(() => {
 });
 
 function toConfig(): ConnectionConfig {
+  const redis = form.driver === "redis";
+  const redisStandalone = !redis || form.redisMode === "standalone";
+  const sshEnabled =
+    (form.driver === "mongodb" && form.mongoUriMode) ||
+    (redis && !redisStandalone)
+      ? false
+      : form.sshEnabled;
   return {
     id: form.id,
     name: form.name.trim(),
@@ -640,12 +715,24 @@ function toConfig(): ConnectionConfig {
     mongoAuthSource: form.mongoAuthSource.trim(),
     mongoUriMode: form.driver === "mongodb" && form.mongoUriMode,
     mongoUri: form.driver === "mongodb" ? form.mongoUri.trim() : "",
+    redisMode: redis ? form.redisMode : undefined,
+    redisNodes:
+      redis && !redisStandalone
+        ? form.redisNodes
+            .split(/[\s,;]+/)
+            .map((node) => node.trim())
+            .filter(Boolean)
+            .join("\n")
+        : "",
+    redisSentinelMaster:
+      redis && form.redisMode === "sentinel"
+        ? form.redisSentinelMaster.trim()
+        : "",
     sslMode: form.sslMode,
     sslCaPath: form.sslCaPath.trim(),
     sslClientCertPath: form.sslClientCertPath.trim(),
     sslClientKeyPath: form.sslClientKeyPath.trim(),
-    sshEnabled:
-      form.driver === "mongodb" && form.mongoUriMode ? false : form.sshEnabled,
+    sshEnabled,
     sshHost: form.sshHost.trim(),
     sshPort: Number(form.sshPort) || 22,
     sshUsername: form.sshUsername.trim(),
@@ -653,11 +740,9 @@ function toConfig(): ConnectionConfig {
     sshKeyPath: form.sshKeyPath.trim(),
     savePassword: form.driver === "sqlite" ? false : form.savePassword,
     saveSshPassword:
-      form.sshEnabled && form.sshAuth === "password"
-        ? form.saveSshPassword
-        : false,
+      sshEnabled && form.sshAuth === "password" ? form.saveSshPassword : false,
     saveSshKeyPassphrase:
-      form.sshEnabled && form.sshAuth === "key"
+      sshEnabled && form.sshAuth === "key"
         ? form.saveSshKeyPassphrase
         : false,
     readOnly: form.readOnly,
@@ -732,13 +817,29 @@ function validate(): boolean {
     return false;
   }
   if (form.driver === "redis") {
-    if (!form.host.trim()) {
-      error.value = "请输入主机地址";
-      return false;
+    if (form.redisMode === "standalone") {
+      if (!form.host.trim()) {
+        error.value = "请输入主机地址";
+        return false;
+      }
+    } else {
+      const issue = redisNodesIssue();
+      if (issue) {
+        error.value = issue;
+        return false;
+      }
+      if (form.redisMode === "sentinel" && !form.redisSentinelMaster.trim()) {
+        error.value = "Sentinel 模式需要填写 Master 名称";
+        return false;
+      }
     }
     const database = form.database.trim();
     if (database && !/^\d+$/.test(database)) {
       error.value = "Redis 数据库编号必须是非负整数";
+      return false;
+    }
+    if (form.redisMode === "cluster" && database && database !== "0") {
+      error.value = "Redis Cluster 只支持数据库 0";
       return false;
     }
   }
@@ -1001,6 +1102,36 @@ function submit() {
             </div>
           </label>
 
+          <div v-if="form.driver === 'redis'" class="span-2 uri-mode-row">
+            <span class="uri-mode-label">拓扑</span>
+            <div class="segmented compact-segmented">
+              <button
+                type="button"
+                class="segment"
+                :class="{ active: form.redisMode === 'standalone' }"
+                @click="setRedisMode('standalone')"
+              >
+                单机
+              </button>
+              <button
+                type="button"
+                class="segment"
+                :class="{ active: form.redisMode === 'cluster' }"
+                @click="setRedisMode('cluster')"
+              >
+                Cluster
+              </button>
+              <button
+                type="button"
+                class="segment"
+                :class="{ active: form.redisMode === 'sentinel' }"
+                @click="setRedisMode('sentinel')"
+              >
+                Sentinel
+              </button>
+            </div>
+          </div>
+
           <div v-if="form.driver === 'mongodb'" class="span-2 uri-mode-row">
             <span class="uri-mode-label">连接方式</span>
             <div class="segmented compact-segmented">
@@ -1071,13 +1202,35 @@ function submit() {
           </template>
 
           <template v-else>
-            <label>
-              主机
-              <input v-model="form.host" placeholder="127.0.0.1" />
+            <template v-if="!(form.driver === 'redis' && form.redisMode !== 'standalone')">
+              <label>
+                主机
+                <input v-model="form.host" placeholder="127.0.0.1" />
+              </label>
+              <label>
+                端口
+                <input v-model.number="form.port" type="number" min="1" max="65535" />
+              </label>
+            </template>
+            <label v-else class="span-2 redis-nodes">
+              {{
+                form.redisMode === "sentinel"
+                  ? "Sentinel 节点（每行一个 host:port）"
+                  : "Cluster 种子节点（每行一个 host:port）"
+              }}
+              <textarea
+                v-model="form.redisNodes"
+                rows="3"
+                spellcheck="false"
+                placeholder="10.0.0.1:6379&#10;10.0.0.2:6379&#10;10.0.0.3:6379"
+              ></textarea>
             </label>
-            <label>
-              端口
-              <input v-model.number="form.port" type="number" min="1" max="65535" />
+            <label
+              v-if="form.driver === 'redis' && form.redisMode === 'sentinel'"
+              class="span-2"
+            >
+              Sentinel Master 名称
+              <input v-model="form.redisSentinelMaster" placeholder="mymaster" />
             </label>
             <label>
               {{ form.driver === "redis" || form.driver === "mongodb" ? "用户名（可选）" : "用户名" }}
@@ -1104,7 +1257,7 @@ function submit() {
                 :placeholder="passwordPlaceholder"
               />
             </label>
-            <label>
+            <label v-if="!(form.driver === 'redis' && form.redisMode === 'cluster')">
               {{
                 form.driver === "redis"
                   ? "数据库编号"
@@ -1125,6 +1278,16 @@ function submit() {
                 "
               />
             </label>
+            <p
+              v-if="form.driver === 'redis' && form.redisMode !== 'standalone'"
+              class="hint span-2"
+            >
+              {{
+                form.redisMode === "cluster"
+                  ? "Redis Cluster 只支持数据库 0，键浏览会通过 CLUSTER SLOTS 逐主节点 SCAN；Cluster / Sentinel 不支持 SSH 隧道。"
+                  : "Sentinel 模式会自动发现当前 Master 并连接；Sentinel / Cluster 不支持 SSH 隧道。"
+              }}
+            </p>
             <p v-if="form.flavor === 'oceanbase'" class="hint span-2">
               OceanBase 使用 MySQL 兼容模式连接，直连默认端口 2881，经 OBProxy 连接通常使用 2883；用户名通常包含租户，例如 root@租户名。Oracle 模式暂不支持。
             </p>
@@ -1308,7 +1471,7 @@ function submit() {
             URI / SRV 连接请直接访问数据库；需要堡垒机时请使用主机 / 端口模式。
           </p>
 
-          <template v-if="(form.driver === 'mysql' || form.driver === 'postgres' || form.driver === 'redis' || form.driver === 'mongodb') && !(form.driver === 'mongodb' && form.mongoUriMode)">
+          <template v-if="(form.driver === 'mysql' || form.driver === 'postgres' || form.driver === 'redis' || form.driver === 'mongodb') && !(form.driver === 'mongodb' && form.mongoUriMode) && !(form.driver === 'redis' && form.redisMode !== 'standalone')">
             <label class="checkbox-row span-2 ssh-toggle">
               <input v-model="form.sshEnabled" type="checkbox" />
               通过 SSH 隧道连接

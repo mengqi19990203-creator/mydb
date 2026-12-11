@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   computed,
+  defineAsyncComponent,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -22,7 +23,7 @@ import ChangePreviewDialog from "./ChangePreviewDialog.vue";
 import QueryCellEditDialog from "./QueryCellEditDialog.vue";
 import ResultTranspose from "./ResultTranspose.vue";
 import SqlCheckDialog from "./SqlCheckDialog.vue";
-import SqlEditor from "./SqlEditor.vue";
+import type SqlEditorComponent from "./SqlEditor.vue";
 import Icon from "./Icon.vue";
 import * as api from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
@@ -98,6 +99,9 @@ const props = defineProps<{
   /// SQL text that produced the current result; used for editability analysis.
   resultSql?: string | null;
   readOnly?: boolean;
+  /// False while the SQL view is hidden; the editor is only created after the
+  /// view becomes visible at least once and then stays mounted to keep undo.
+  visible?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -153,7 +157,35 @@ watch(
     snapshotOpen.value = false;
   },
 );
-const sqlEditor = ref<InstanceType<typeof SqlEditor> | null>(null);
+/// CodeMirror is the largest dependency of the query view. Load it on demand
+/// so a cold start on the home screen does not parse the editor bundle.
+const SqlEditor = defineAsyncComponent(() => import("./SqlEditor.vue"));
+type SqlEditorHandle = InstanceType<typeof SqlEditorComponent>;
+const sqlEditor = ref<SqlEditorHandle | null>(null);
+const editorActivated = ref(props.visible !== false);
+let pendingEditorFocus = false;
+let pendingSnippet: string | null = null;
+
+watch(
+  () => props.visible,
+  (visible) => {
+    if (visible) editorActivated.value = true;
+  },
+);
+
+watch(sqlEditor, (editor) => {
+  if (!editor) return;
+  if (pendingEditorFocus) {
+    pendingEditorFocus = false;
+    editor.focus();
+  }
+  if (pendingSnippet !== null) {
+    const snippet = pendingSnippet;
+    pendingSnippet = null;
+    editor.insertSnippet(snippet);
+  }
+});
+
 const liveHidden = ref(0);
 const pinnedHidden = ref(0);
 const liveFilter = reactive({
@@ -1046,7 +1078,12 @@ watch(
 );
 
 function insertSnippet(text: string) {
-  sqlEditor.value?.insertSnippet(text);
+  if (sqlEditor.value) {
+    sqlEditor.value.insertSnippet(text);
+  } else {
+    // The editor bundle may still be loading on the very first activation.
+    pendingSnippet = text;
+  }
 }
 
 function handleExportRequest(snapshot: ResultExportSnapshot) {
@@ -1076,7 +1113,13 @@ function handleExported(path: string, rows: number) {
 
 defineExpose({
   requestExport,
-  focusEditor: () => sqlEditor.value?.focus(),
+  focusEditor: () => {
+    if (sqlEditor.value) {
+      sqlEditor.value.focus();
+    } else {
+      pendingEditorFocus = true;
+    }
+  },
   insertSnippet,
   insertAtCursor: (text: string) => sqlEditor.value?.insertAtCursor(text) ?? false,
   getAiSnapshot: () => chartData.value,
@@ -1369,6 +1412,7 @@ async function copyError(error: string) {
         </div>
       </div>
       <SqlEditor
+        v-if="editorActivated"
         ref="sqlEditor"
         :model-value="sql"
         :tab-id="tabId"
@@ -1845,6 +1889,7 @@ async function copyError(error: string) {
       :open="exportOpen"
       :snapshot="exportSnapshot"
       :driver="driver"
+      :connection-id="connectionId"
       :filename-prefix="
         activePin ? `mydb-pin-${activePin.name}` : undefined
       "

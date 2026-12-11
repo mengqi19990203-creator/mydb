@@ -11,8 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
+
+/// History is not critical data. Keep it in memory and persist writes after a
+/// short quiet period so a burst of statements (or a fast auto-refresh) does
+/// not encrypt, fsync and rewrite the whole file once per statement.
+const FLUSH_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,16 +33,117 @@ pub struct HistoryEntry {
     pub error: Option<String>,
 }
 
-fn history_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+struct HistoryBuffer {
+    path: PathBuf,
+    entries: Vec<HistoryEntry>,
+    loaded: bool,
+    dirty: bool,
+    flush_scheduled: bool,
 }
 
-fn with_lock<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let _guard = history_lock()
+impl HistoryBuffer {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            entries: Vec::new(),
+            loaded: false,
+            dirty: false,
+            flush_scheduled: false,
+        }
+    }
+
+    fn ensure_loaded(&mut self) -> Result<(), String> {
+        if self.loaded {
+            return Ok(());
+        }
+        let mut entries = load_file(&self.path)?;
+        // Upgrade history written before credential redaction existed.
+        if scrub(&mut entries) {
+            write_file(&self.path, &entries)?;
+        }
+        self.entries = entries;
+        self.loaded = true;
+        Ok(())
+    }
+
+    fn flush_now(&mut self) -> Result<(), String> {
+        self.flush_scheduled = false;
+        if !self.dirty {
+            return Ok(());
+        }
+        self.dirty = false;
+        if let Err(error) = save_file(&self.path, &self.entries) {
+            self.dirty = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct HistoryState {
+    buffer: Option<HistoryBuffer>,
+}
+
+impl HistoryState {
+    fn buffer_for(&mut self, path: &Path) -> &mut HistoryBuffer {
+        let stale = self
+            .buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.path != path);
+        if stale {
+            self.buffer = Some(HistoryBuffer::new(path));
+        }
+        self.buffer
+            .as_mut()
+            .expect("history buffer was just created")
+    }
+}
+
+fn history_state() -> &'static Mutex<HistoryState> {
+    static STATE: OnceLock<Mutex<HistoryState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HistoryState::default()))
+}
+
+fn with_state<T>(
+    action: impl FnOnce(&mut HistoryState) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut state = history_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    action()
+    action(&mut state)
+}
+
+#[cfg(test)]
+fn with_lock<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_state(|_| action())
+}
+
+/// Writes the latest in-memory snapshot once, after `FLUSH_DELAY`. Additional
+/// records that arrive during the delay are folded into the same write. The
+/// state lock is held while writing, so `clear` / `delete` can never race a
+/// stale snapshot back onto disk.
+fn flush_loop() {
+    std::thread::sleep(FLUSH_DELAY);
+    let _ = with_state(|state| {
+        let Some(buffer) = state.buffer.as_mut() else {
+            return Ok(());
+        };
+        if let Err(error) = buffer.flush_now() {
+            eprintln!("保存执行历史失败: {error}");
+        }
+        Ok(())
+    });
+}
+
+/// Persists pending history before the process exits. The regular flush may
+/// still be sleeping or waiting for the lock; this call is synchronous.
+pub fn flush(app: &AppHandle) -> Result<(), String> {
+    let path = history_path(app)?;
+    with_state(|state| match state.buffer.as_mut() {
+        Some(buffer) if buffer.path == path => buffer.flush_now(),
+        _ => Ok(()),
+    })
 }
 
 fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -107,11 +214,17 @@ fn trim_entries(entries: &mut Vec<HistoryEntry>, limit: usize) {
 }
 
 pub fn load(app: &AppHandle) -> Result<Vec<HistoryEntry>, String> {
-    load_scrubbed(&history_path(app)?)
+    let path = history_path(app)?;
+    with_state(|state| {
+        let buffer = state.buffer_for(&path);
+        buffer.ensure_loaded()?;
+        Ok(buffer.entries.clone())
+    })
 }
 
 /// Reads history and rewrites it once if an entry still contains a credential
 /// literal (written before history redaction was introduced).
+#[cfg(test)]
 fn load_scrubbed(path: &Path) -> Result<Vec<HistoryEntry>, String> {
     with_lock(|| {
         let mut entries = load_file(path)?;
@@ -127,48 +240,96 @@ pub fn retention_limit(app: &AppHandle) -> usize {
 }
 
 pub fn clear(app: &AppHandle) -> Result<(), String> {
-    clear_at(&history_path(app)?)
-}
-
-fn clear_at(path: &Path) -> Result<(), String> {
-    with_lock(|| {
-        if path.exists() {
-            fs::remove_file(path).map_err(|error| format!("清空执行历史失败: {error}"))?;
+    let path = history_path(app)?;
+    with_state(|state| {
+        clear_path(&path)?;
+        if let Some(buffer) = state.buffer.as_mut().filter(|buffer| buffer.path == path) {
+            buffer.entries.clear();
+            buffer.loaded = true;
+            buffer.dirty = false;
         }
         Ok(())
     })
 }
 
-pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
-    delete_at(&history_path(app)?, id)
+fn clear_path(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        fs::remove_file(path).map_err(|error| format!("清空执行历史失败: {error}"))?;
+    }
+    Ok(())
 }
 
-fn delete_at(path: &Path, id: &str) -> Result<(), String> {
-    with_lock(|| {
-        let mut entries = load_file(path)?;
-        let before = entries.len();
-        entries.retain(|entry| entry.id != id);
-        if entries.len() == before {
+#[cfg(test)]
+fn clear_at(path: &Path) -> Result<(), String> {
+    with_lock(|| clear_path(path))
+}
+
+pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
+    let path = history_path(app)?;
+    with_state(|state| {
+        if let Some(buffer) = state.buffer.as_mut().filter(|buffer| buffer.path == path) {
+            buffer.ensure_loaded()?;
+            let before = buffer.entries.len();
+            buffer.entries.retain(|entry| entry.id != id);
+            if buffer.entries.len() == before {
+                return Ok(());
+            }
+            save_file(&path, &buffer.entries)?;
+            buffer.dirty = false;
             return Ok(());
         }
-        save_file(path, &entries)
+        delete_path(&path, id)
     })
+}
+
+fn delete_path(path: &Path, id: &str) -> Result<(), String> {
+    let mut entries = load_file(path)?;
+    let before = entries.len();
+    entries.retain(|entry| entry.id != id);
+    if entries.len() == before {
+        return Ok(());
+    }
+    save_file(path, &entries)
+}
+
+#[cfg(test)]
+fn delete_at(path: &Path, id: &str) -> Result<(), String> {
+    with_lock(|| delete_path(path, id))
 }
 
 pub fn clear_for_connection(app: &AppHandle, connection_id: &str) -> Result<(), String> {
-    clear_for_connection_at(&history_path(app)?, connection_id)
-}
-
-fn clear_for_connection_at(path: &Path, connection_id: &str) -> Result<(), String> {
-    with_lock(|| {
-        let mut entries = load_file(path)?;
-        let before = entries.len();
-        entries.retain(|entry| entry.connection_id != connection_id);
-        if entries.len() == before {
+    let path = history_path(app)?;
+    with_state(|state| {
+        if let Some(buffer) = state.buffer.as_mut().filter(|buffer| buffer.path == path) {
+            buffer.ensure_loaded()?;
+            let before = buffer.entries.len();
+            buffer
+                .entries
+                .retain(|entry| entry.connection_id != connection_id);
+            if buffer.entries.len() == before {
+                return Ok(());
+            }
+            save_file(&path, &buffer.entries)?;
+            buffer.dirty = false;
             return Ok(());
         }
-        save_file(path, &entries)
+        clear_for_connection_path(&path, connection_id)
     })
+}
+
+fn clear_for_connection_path(path: &Path, connection_id: &str) -> Result<(), String> {
+    let mut entries = load_file(path)?;
+    let before = entries.len();
+    entries.retain(|entry| entry.connection_id != connection_id);
+    if entries.len() == before {
+        return Ok(());
+    }
+    save_file(path, &entries)
+}
+
+#[cfg(test)]
+fn clear_for_connection_at(path: &Path, connection_id: &str) -> Result<(), String> {
+    with_lock(|| clear_for_connection_path(path, connection_id))
 }
 
 pub fn set_retention_limit(app: &AppHandle, limit: usize) -> Result<(), String> {
@@ -191,12 +352,14 @@ fn set_retention_limit_at(
             history_retention_limit: limit,
         },
     )?;
-    with_lock(|| {
-        let mut entries = load_file(history_path)?;
-        let before = entries.len();
-        trim_entries(&mut entries, limit);
-        if entries.len() != before {
-            save_file(history_path, &entries)?;
+    with_state(|state| {
+        let buffer = state.buffer_for(history_path);
+        buffer.ensure_loaded()?;
+        let before = buffer.entries.len();
+        trim_entries(&mut buffer.entries, limit);
+        if buffer.entries.len() != before {
+            save_file(&buffer.path, &buffer.entries)?;
+            buffer.dirty = false;
         }
         Ok(())
     })
@@ -214,7 +377,7 @@ pub fn record(
 ) -> Result<(), String> {
     let path = history_path(app)?;
     let limit = retention_limit(app);
-    let entry = HistoryEntry {
+    let mut entry = HistoryEntry {
         id: Uuid::new_v4().to_string(),
         connection_id: connection_id.to_string(),
         connection_name: connection_name.to_string(),
@@ -224,9 +387,25 @@ pub fn record(
         success,
         error,
     };
-    record_at(&path, limit, entry)
+    // The in-memory copy is what the history panel reads, so redact it here
+    // instead of waiting for the next disk round-trip.
+    scrub(std::slice::from_mut(&mut entry));
+
+    with_state(|state| {
+        let buffer = state.buffer_for(&path);
+        buffer.ensure_loaded()?;
+        buffer.entries.insert(0, entry);
+        trim_entries(&mut buffer.entries, limit);
+        buffer.dirty = true;
+        if !buffer.flush_scheduled {
+            buffer.flush_scheduled = true;
+            std::thread::spawn(flush_loop);
+        }
+        Ok(())
+    })
 }
 
+#[cfg(test)]
 fn record_at(path: &Path, limit: usize, entry: HistoryEntry) -> Result<(), String> {
     with_lock(|| {
         let mut entries = load_file(path)?;

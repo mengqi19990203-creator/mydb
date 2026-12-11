@@ -35,10 +35,11 @@ chrono = { version = "0.4.45", features = ["serde"] }
 bigdecimal = "0.4.11"
 keyring = { version = "4.2.0", features = ["v1"] }
 russh = "0.65.1"
-redis = { version = "0.32.7", features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+redis = { version = "0.32.7", features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "cluster-async", "sentinel"] }
 csv = "1.4.0"
 futures-util = "0.3"
 rust_xlsxwriter = "0.104.0"
+regex = "1"
 percent-encoding = "2.3"
 calamine = { version = "0.38.0", features = ["dates"] }
 # Used only to inspect an .xlsx central directory before calamine expands it

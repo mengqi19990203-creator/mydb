@@ -501,102 +501,124 @@ const dbxHighlight = HighlightStyle.define([
   { tag: tags.typeName, color: "var(--syntax-type, #8ab4f8)" },
 ]);
 
+function editorExtensions() {
+  return [
+    basicSetup,
+    language.of(languageFor(props.driver, props.completionTables)),
+    editorTheme,
+    Prec.high(syntaxHighlighting(dbxHighlight)),
+    EditorView.lineWrapping,
+    navigationHoverField,
+    EditorView.domEventHandlers({
+      mousemove(event, target) {
+        const modifier = event.metaKey || event.ctrlKey;
+        if (!modifier) {
+          lastModifierDown = false;
+          clearNavigationHover();
+          return;
+        }
+        const now = performance.now();
+        if (
+          lastModifierDown &&
+          now - lastHoverAt < 50
+        ) {
+          return;
+        }
+        lastModifierDown = true;
+        lastHoverAt = now;
+        const position = target.posAtCoords({
+          x: event.clientX,
+          y: event.clientY,
+        });
+        if (position == null) {
+          clearNavigationHover();
+          return;
+        }
+        const started = performance.now();
+        const payload = resolveNavigationAt(position);
+        if (performance.now() - started > 50) {
+          clearNavigationHover();
+          return;
+        }
+        setHover(
+          payload?.kind
+            ? { from: payload.from, to: payload.to }
+            : null,
+        );
+      },
+      mouseleave() {
+        clearNavigationHover();
+      },
+      mousedown(event, target) {
+        if (event.button !== 0) return false;
+        if (!event.metaKey && !event.ctrlKey) return false;
+        const position = target.posAtCoords({
+          x: event.clientX,
+          y: event.clientY,
+        });
+        if (position == null) return false;
+        const payload = resolveNavigationAt(position);
+        if (!payload) return false;
+        event.preventDefault();
+        emit("navigate", payload);
+        clearNavigationHover();
+        return true;
+      },
+    }),
+    EditorView.updateListener.of((update) => {
+      if (update.docChanged) {
+        emit("update:modelValue", update.state.doc.toString());
+      }
+      if (update.docChanged || update.selectionSet) {
+        emit("selection", selectedText(update.state));
+        scheduleScope(update.state);
+      }
+    }),
+    keymap.of([
+      {
+        key: "Mod-Enter",
+        run: (target) => {
+          const selection = selectedText(target.state);
+          emit("run", selection || undefined);
+          return true;
+        },
+      },
+      {
+        key: "F12",
+        run: (target) => navigateAt(target.state.selection.main.head),
+      },
+    ]),
+  ];
+}
+
+/// CodeMirror keeps undo history inside `EditorState`. Reusing one view while
+/// swapping only the document puts every tab on a shared undo stack, so
+/// `Cmd+Z` after switching tabs can restore another tab's SQL. Cache one state
+/// per tab and restore it on activation instead.
+const editorStates = new Map<string, EditorState>();
+const MAX_CACHED_TABS = 32;
+
+function cacheState(tabId: string, state: EditorState) {
+  editorStates.delete(tabId);
+  editorStates.set(tabId, state);
+  while (editorStates.size > MAX_CACHED_TABS) {
+    const oldest = editorStates.keys().next().value;
+    if (oldest === undefined || oldest === tabId) break;
+    editorStates.delete(oldest);
+  }
+}
+
 onMounted(() => {
   if (!host.value) return;
 
   view = new EditorView({
     state: EditorState.create({
       doc: props.modelValue,
-      extensions: [
-        basicSetup,
-        language.of(languageFor(props.driver, props.completionTables)),
-        editorTheme,
-        Prec.high(syntaxHighlighting(dbxHighlight)),
-        EditorView.lineWrapping,
-        navigationHoverField,
-        EditorView.domEventHandlers({
-          mousemove(event, target) {
-            const modifier = event.metaKey || event.ctrlKey;
-            if (!modifier) {
-              lastModifierDown = false;
-              clearNavigationHover();
-              return;
-            }
-            const now = performance.now();
-            if (
-              lastModifierDown &&
-              now - lastHoverAt < 50
-            ) {
-              return;
-            }
-            lastModifierDown = true;
-            lastHoverAt = now;
-            const position = target.posAtCoords({
-              x: event.clientX,
-              y: event.clientY,
-            });
-            if (position == null) {
-              clearNavigationHover();
-              return;
-            }
-            const started = performance.now();
-            const payload = resolveNavigationAt(position);
-            if (performance.now() - started > 50) {
-              clearNavigationHover();
-              return;
-            }
-            setHover(
-              payload?.kind
-                ? { from: payload.from, to: payload.to }
-                : null,
-            );
-          },
-          mouseleave() {
-            clearNavigationHover();
-          },
-          mousedown(event, target) {
-            if (event.button !== 0) return false;
-            if (!event.metaKey && !event.ctrlKey) return false;
-            const position = target.posAtCoords({
-              x: event.clientX,
-              y: event.clientY,
-            });
-            if (position == null) return false;
-            const payload = resolveNavigationAt(position);
-            if (!payload) return false;
-            event.preventDefault();
-            emit("navigate", payload);
-            clearNavigationHover();
-            return true;
-          },
-        }),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            emit("update:modelValue", update.state.doc.toString());
-          }
-          if (update.docChanged || update.selectionSet) {
-            emit("selection", selectedText(update.state));
-            scheduleScope(update.state);
-          }
-        }),
-        keymap.of([
-          {
-            key: "Mod-Enter",
-            run: (target) => {
-              const selection = selectedText(target.state);
-              emit("run", selection || undefined);
-              return true;
-            },
-          },
-          {
-            key: "F12",
-            run: (target) => navigateAt(target.state.selection.main.head),
-          },
-        ]),
-      ],
+      extensions: editorExtensions(),
     }),
     parent: host.value,
   });
+  cacheState(props.tabId, view.state);
 
   // The parent owns the per-tab selection so the toolbar Run button can use
   // it after the editor loses focus.
@@ -614,11 +636,43 @@ onBeforeUnmount(() => {
 
 watch(
   () => props.tabId,
-  () => {
+  (next, previous) => {
     if (!view) return;
-    view.dispatch({ selection: { anchor: 0 } });
-    emit("selection", "");
-    scheduleScope(view.state);
+    // Preserve the outgoing tab's document, cursor and undo stack before the
+    // view is repointed at another state.
+    if (previous && previous !== next) {
+      cacheState(previous, view.state);
+    }
+
+    let nextState = editorStates.get(next);
+    if (nextState) {
+      if (nextState.doc.toString() !== props.modelValue) {
+        nextState = nextState.update({
+          changes: {
+            from: 0,
+            to: nextState.doc.length,
+            insert: props.modelValue,
+          },
+        }).state;
+      }
+      // Driver / completion data may have changed while this tab was cached.
+      nextState = nextState.update({
+        effects: language.reconfigure(
+          languageFor(props.driver, props.completionTables),
+        ),
+      }).state;
+      view.setState(nextState);
+    } else {
+      nextState = EditorState.create({
+        doc: props.modelValue,
+        extensions: editorExtensions(),
+      });
+      view.setState(nextState);
+    }
+
+    cacheState(next, nextState);
+    emit("selection", selectedText(nextState));
+    scheduleScope(nextState);
   },
 );
 
@@ -648,6 +702,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  editorStates.clear();
   view?.destroy();
   view = undefined;
 });

@@ -1050,9 +1050,7 @@ async fn redis_server_sections(
         .unwrap_or_else(|| config.database.trim().parse().unwrap_or(0));
     let scope = format!("db{:02}", current_database.max(0));
 
-    let info_text = ::redis::cmd("INFO")
-        .query_async::<String>(&mut connection)
-        .await;
+    let info_text = redis_client::server_info(&mut connection).await;
     match info_text {
         Err(error) => Ok((
             scope,
@@ -1063,7 +1061,16 @@ async fn redis_server_sections(
             )],
         )),
         Ok(info_text) => {
-            let info = parse_redis_info(&info_text);
+            let mut info = parse_redis_info(&info_text);
+            // INFO reports the node mode; show the topology the user chose so
+            // Sentinel masters are not labelled as standalone.
+            let mode = config.redis_mode.trim();
+            if !mode.is_empty() && mode != "standalone" {
+                info.insert("redis_mode".to_string(), mode.to_string());
+            }
+            if mode == "cluster" {
+                info.insert("cluster_enabled".to_string(), "1".to_string());
+            }
             let databases = redis_client::list_databases(&mut connection)
                 .await
                 .map(|databases| databases.databases);

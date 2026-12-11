@@ -2,7 +2,16 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from "vue";
 import AppMenuBar from "./components/AppMenuBar.vue";
 import CommandPalette from "./components/CommandPalette.vue";
 import ConnectionDialog from "./components/ConnectionDialog.vue";
@@ -11,44 +20,78 @@ import BackupSettingsDialog from "./components/BackupSettingsDialog.vue";
 import RestoreDialog from "./components/RestoreDialog.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import CreateTableDialog from "./components/CreateTableDialog.vue";
-import CreateDatabaseDialog from "./components/CreateDatabaseDialog.vue";
-import CreateObjectDialog from "./components/CreateObjectDialog.vue";
+import type CreateDatabaseDialogComponent from "./components/CreateDatabaseDialog.vue";
+
+const CreateDatabaseDialog = defineAsyncComponent(
+  () => import("./components/CreateDatabaseDialog.vue"),
+);
+const CreateObjectDialog = defineAsyncComponent(
+  () => import("./components/CreateObjectDialog.vue"),
+);
 import DangerousSqlDialog from "./components/DangerousSqlDialog.vue";
 import AiSqlDialog from "./components/AiSqlDialog.vue";
 import DatasetsDialog from "./components/DatasetsDialog.vue";
 import DataSyncDialog from "./components/DataSyncDialog.vue";
 import DataTransferDialog from "./components/DataTransferDialog.vue";
-import DatabaseDocsDialog from "./components/DatabaseDocsDialog.vue";
-import DatabaseExportDialog from "./components/DatabaseExportDialog.vue";
-import DatabaseSearchDialog from "./components/DatabaseSearchDialog.vue";
+const DatabaseDocsDialog = defineAsyncComponent(
+  () => import("./components/DatabaseDocsDialog.vue"),
+);
+const DatabaseExportDialog = defineAsyncComponent(
+  () => import("./components/DatabaseExportDialog.vue"),
+);
+const DatabaseSearchDialog = defineAsyncComponent(
+  () => import("./components/DatabaseSearchDialog.vue"),
+);
 import DriverIcon from "./components/DriverIcon.vue";
-import ErDiagram from "./components/ErDiagram.vue";
-import GenerateDataDialog from "./components/GenerateDataDialog.vue";
-import GlobalSearchDialog from "./components/GlobalSearchDialog.vue";
+const ErDiagram = defineAsyncComponent(
+  () => import("./components/ErDiagram.vue"),
+);
+const GenerateDataDialog = defineAsyncComponent(
+  () => import("./components/GenerateDataDialog.vue"),
+);
+const GlobalSearchDialog = defineAsyncComponent(
+  () => import("./components/GlobalSearchDialog.vue"),
+);
 import HomeView from "./components/HomeView.vue";
 import Icon from "./components/Icon.vue";
 import ImportWizardDialog from "./components/ImportWizardDialog.vue";
-import MongoWorkspace from "./components/MongoWorkspace.vue";
+const MongoWorkspace = defineAsyncComponent(
+  () => import("./components/MongoWorkspace.vue"),
+);
 import ObjectBrowser from "./components/ObjectBrowser.vue";
-import ObjectSourceDialog from "./components/ObjectSourceDialog.vue";
+const ObjectSourceDialog = defineAsyncComponent(
+  () => import("./components/ObjectSourceDialog.vue"),
+);
 import PromptDialog from "./components/PromptDialog.vue";
-import QueryBuilderDialog from "./components/QueryBuilderDialog.vue";
+const QueryBuilderDialog = defineAsyncComponent(
+  () => import("./components/QueryBuilderDialog.vue"),
+);
 import QueryWorkspace from "./components/QueryWorkspace.vue";
-import RedisWorkspace from "./components/RedisWorkspace.vue";
+const RedisWorkspace = defineAsyncComponent(
+  () => import("./components/RedisWorkspace.vue"),
+);
 import RightDock from "./components/RightDock.vue";
 import ResizeHandle from "./components/ResizeHandle.vue";
 import SchemaSyncDialog from "./components/SchemaSyncDialog.vue";
-import ServerActivityDialog from "./components/ServerActivityDialog.vue";
+const ServerActivityDialog = defineAsyncComponent(
+  () => import("./components/ServerActivityDialog.vue"),
+);
 import SettingsDialog from "./components/SettingsDialog.vue";
 import ShortcutHelpDialog from "./components/ShortcutHelpDialog.vue";
-import SqlFileExecuteDialog from "./components/SqlFileExecuteDialog.vue";
+const SqlFileExecuteDialog = defineAsyncComponent(
+  () => import("./components/SqlFileExecuteDialog.vue"),
+);
 import SqlFilesDialog from "./components/SqlFilesDialog.vue";
 import SqlParametersDialog from "./components/SqlParametersDialog.vue";
 import SqlFormatSettingsDialog from "./components/SqlFormatSettingsDialog.vue";
 import SqlSnippetDialog from "./components/SqlSnippetDialog.vue";
 import StatusBar from "./components/StatusBar.vue";
-import TableDataView from "./components/TableDataView.vue";
-import TableStructureView from "./components/TableStructureView.vue";
+const TableDataView = defineAsyncComponent(
+  () => import("./components/TableDataView.vue"),
+);
+const TableStructureView = defineAsyncComponent(
+  () => import("./components/TableStructureView.vue"),
+);
 import UnsavedWorkDialog from "./components/UnsavedWorkDialog.vue";
 import WorkspaceStart from "./components/WorkspaceStart.vue";
 import * as api from "./lib/api";
@@ -608,9 +651,9 @@ const datasetCurrent = computed<DatasetSource | null>(() => {
 const objectSource = ref<{ kind: string; name: string } | null>(null);
 const createNamespaceOpen = ref(false);
 const createNamespaceMode = ref<"database" | "schema">("database");
-const createNamespaceRef = ref<InstanceType<typeof CreateDatabaseDialog> | null>(
-  null,
-);
+const createNamespaceRef = ref<InstanceType<
+  typeof CreateDatabaseDialogComponent
+> | null>(null);
 const generateTarget = ref<{
   connectionId: string;
   table: string;
@@ -2259,6 +2302,20 @@ function connectionTarget(connection: ConnectionConfig): string {
     const label = /^\d+$/.test(value)
       ? `db${value.padStart(2, "0")}`
       : `db${value}`;
+    const nodes = (connection.redisNodes ?? "")
+      .split(/[\s,;]+/)
+      .filter(Boolean);
+    if (connection.redisMode === "cluster") {
+      return `Cluster · ${connection.host}:${connection.port}${
+        nodes.length > 1 ? ` 等 ${nodes.length} 个节点` : ""
+      }`;
+    }
+    if (connection.redisMode === "sentinel") {
+      const master = connection.redisSentinelMaster
+        ? ` · ${connection.redisSentinelMaster}`
+        : "";
+      return `Sentinel · ${connection.host}:${connection.port}${master} · ${label}`;
+    }
     return `${connection.host}:${connection.port} · ${label}`;
   }
   if (connection.driver === "mongodb") {
@@ -10310,6 +10367,7 @@ onBeforeUnmount(() => {
           <QueryWorkspace
             ref="queryWorkspaceRef"
             v-show="viewMode === 'sql'"
+            :visible="viewMode === 'sql'"
             :sql="sql"
             :tab-id="activeTabId"
             :tab-title="activeTab?.title ?? '查询'"

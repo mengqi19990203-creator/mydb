@@ -214,30 +214,36 @@ async fn execute_on_connection(
     }
 
     if is_read_query("mysql", sql) {
-        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .fetch_all(&mut *connection)
+        // Stream rows instead of materializing the whole result: the UI only
+        // shows `max_rows`, so a large table must not cost memory
+        // proportional to its row count. Drain the stream afterwards so the
+        // pooled connection is clean for the next statement.
+        let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch(&mut *connection);
+        let mut columns: Vec<String> = Vec::new();
+        let mut values: Vec<Vec<Value>> = Vec::with_capacity(max_rows.min(256));
+        let mut truncated = false;
+        while let Some(row) = stream
+            .try_next()
             .await
-            .map_err(|error| format!("查询失败: {error}"))?;
-
-        let columns = rows
-            .first()
-            .map(|row| {
-                row.columns()
+            .map_err(|error| format!("查询失败: {error}"))?
+        {
+            if columns.is_empty() && row.len() > 0 {
+                columns = row
+                    .columns()
                     .iter()
                     .map(|column| column.name().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let truncated = rows.len() > max_rows;
-        let values = rows
-            .iter()
-            .take(max_rows)
-            .map(|row| {
-                (0..row.len())
-                    .map(|index| value_to_json(row, index))
-                    .collect()
-            })
-            .collect();
+                    .collect();
+            }
+            if values.len() < max_rows {
+                values.push(
+                    (0..row.len())
+                        .map(|index| value_to_json(&row, index))
+                        .collect(),
+                );
+            } else {
+                truncated = true;
+            }
+        }
 
         Ok(QueryResult {
             columns,

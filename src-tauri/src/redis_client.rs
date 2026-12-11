@@ -3,8 +3,11 @@
 // (get_slowlog). Adapted to mydb's redis crate types and connection cache.
 
 use crate::models::ConnectionConfig;
-use redis::aio::MultiplexedConnection;
-use redis::{ConnectionAddr, ConnectionInfo, RedisConnectionInfo};
+use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::cluster::ClusterClient;
+use redis::cluster_async::ClusterConnection;
+use redis::sentinel::{Sentinel, SentinelNodeConnectionInfo};
+use redis::{ConnectionAddr, ConnectionInfo, RedisConnectionInfo, TlsMode, Value};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -139,43 +142,206 @@ fn tls_enabled(config: &ConnectionConfig) -> Result<bool, String> {
     }
 }
 
-pub async fn connect(
-    config: &ConnectionConfig,
-    host: &str,
-    port: u16,
-    password: Option<&str>,
-) -> Result<MultiplexedConnection, String> {
-    let username = config.username.trim();
-    let addr = if tls_enabled(config)? {
-        ConnectionAddr::TcpTls {
-            host: host.to_string(),
-            port,
-            insecure: false,
-            tls_params: None,
+/// Redis topology selected by `ConnectionConfig::redis_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedisMode {
+    Standalone,
+    Cluster,
+    Sentinel,
+}
+
+/// Validates and normalizes a `redis_mode` value for persistence.
+pub fn normalize_mode(value: &str) -> Result<&'static str, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "standalone" => Ok("standalone"),
+        "cluster" => Ok("cluster"),
+        "sentinel" => Ok("sentinel"),
+        other => Err(format!("不支持的 Redis 连接方式: {other}")),
+    }
+}
+
+pub fn connection_mode(config: &ConnectionConfig) -> Result<RedisMode, String> {
+    Ok(match normalize_mode(&config.redis_mode)? {
+        "cluster" => RedisMode::Cluster,
+        "sentinel" => RedisMode::Sentinel,
+        _ => RedisMode::Standalone,
+    })
+}
+
+/// Parses `host:port` seed lists separated by whitespace, commas or
+/// semicolons. Accepts `redis://` / `rediss://` prefixes, `user:pass@`
+/// userinfo and trailing `/db`, plus bracketed IPv6 literals.
+pub fn parse_nodes(raw: &str, default_port: u16) -> Result<Vec<(String, u16)>, String> {
+    let mut nodes: Vec<(String, u16)> = Vec::new();
+    for token in raw.split(|character: char| {
+        character == ',' || character == ';' || character.is_whitespace()
+    }) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
         }
-    } else {
-        ConnectionAddr::Tcp(host.to_string(), port)
-    };
-    let info = ConnectionInfo {
-        addr,
-        redis: RedisConnectionInfo {
-            // Always start on db0: Redis Cluster rejects SELECT, so the
-            // requested database is applied later by `ensure_database`.
-            db: 0,
-            username: if username.is_empty() {
-                None
+        let token = token
+            .strip_prefix("redis://")
+            .or_else(|| token.strip_prefix("rediss://"))
+            .unwrap_or(token);
+        let token = token.split('/').next().unwrap_or(token);
+        let token = token.rsplit_once('@').map_or(token, |(_, host)| host);
+        let (host, port) = if let Some(rest) = token.strip_prefix('[') {
+            let Some((host, tail)) = rest.split_once(']') else {
+                return Err(format!(
+                    "Redis 节点格式无效: {token}（IPv6 请写成 [地址]:端口）"
+                ));
+            };
+            let port = match tail.strip_prefix(':') {
+                Some(value) if !value.is_empty() => value
+                    .parse::<u16>()
+                    .map_err(|_| format!("Redis 节点端口无效: {token}"))?,
+                _ => default_port,
+            };
+            (host.to_string(), port)
+        } else if let Some((host, port)) = token.rsplit_once(':') {
+            if host.contains(':') {
+                return Err(format!(
+                    "Redis 节点格式无效: {token}（IPv6 请写成 [地址]:端口）"
+                ));
+            }
+            let port = if port.is_empty() {
+                default_port
             } else {
-                Some(username.to_string())
-            },
+                port.parse::<u16>()
+                    .map_err(|_| format!("Redis 节点端口无效: {token}"))?
+            };
+            (host.to_string(), port)
+        } else {
+            (token.to_string(), default_port)
+        };
+        let host = host.trim().to_string();
+        if host.is_empty() {
+            return Err("Redis 节点主机不能为空".to_string());
+        }
+        if port == 0 {
+            return Err(format!("Redis 节点端口无效: {token}"));
+        }
+        if !nodes.iter().any(|(item, item_port)| {
+            *item == host && *item_port == port
+        }) {
+            nodes.push((host, port));
+        }
+    }
+    if nodes.is_empty() {
+        return Err("请至少填写一个 Redis 节点，格式为 host:port".to_string());
+    }
+    Ok(nodes)
+}
+
+/// Seed nodes for cluster / sentinel connections, falling back to the
+/// legacy single host/port fields when the node list is empty.
+pub fn config_nodes(config: &ConnectionConfig) -> Result<Vec<(String, u16)>, String> {
+    if config.redis_nodes.trim().is_empty() {
+        if config.host.trim().is_empty() {
+            return Err("请至少填写一个 Redis 节点，格式为 host:port".to_string());
+        }
+        let port = if config.port == 0 { 6379 } else { config.port };
+        return Ok(vec![(config.host.trim().to_string(), port)]);
+    }
+    parse_nodes(&config.redis_nodes, 6379)
+}
+
+fn tls_mode(enabled: bool) -> Option<TlsMode> {
+    if enabled { Some(TlsMode::Secure) } else { None }
+}
+
+#[derive(Clone)]
+pub(crate) struct RedisAuth {
+    username: Option<String>,
+    password: Option<String>,
+    tls: bool,
+}
+
+impl RedisAuth {
+    fn from_config(config: &ConnectionConfig, password: Option<&str>) -> Result<Self, String> {
+        Ok(Self {
+            username: Some(config.username.trim().to_string()).filter(|value| !value.is_empty()),
             password: password
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string),
-            ..Default::default()
-        },
-    };
+            tls: tls_enabled(config)?,
+        })
+    }
 
-    let client = redis::Client::open(info).map_err(|error| redis_error("Redis 配置无效", error))?;
+    fn connection_info(&self, host: &str, port: u16) -> ConnectionInfo {
+        let addr = if self.tls {
+            ConnectionAddr::TcpTls {
+                host: host.to_string(),
+                port,
+                insecure: false,
+                tls_params: None,
+            }
+        } else {
+            ConnectionAddr::Tcp(host.to_string(), port)
+        };
+        ConnectionInfo {
+            addr,
+            redis: RedisConnectionInfo {
+                db: 0,
+                username: self.username.clone(),
+                password: self.password.clone(),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// A cached Redis connection. Standalone and Sentinel connections use a
+/// multiplexed single-node connection; Cluster connections route each command
+/// by key slot.
+#[derive(Clone)]
+pub enum RedisConnection {
+    Single(MultiplexedConnection),
+    Cluster {
+        connection: ClusterConnection,
+        auth: RedisAuth,
+    },
+}
+
+impl ConnectionLike for RedisConnection {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a redis::Cmd) -> redis::RedisFuture<'a, Value> {
+        match self {
+            Self::Single(connection) => connection.req_packed_command(cmd),
+            Self::Cluster { connection, .. } => connection.req_packed_command(cmd),
+        }
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<Value>> {
+        match self {
+            Self::Single(connection) => connection.req_packed_commands(cmd, offset, count),
+            Self::Cluster { connection, .. } => {
+                connection.req_packed_commands(cmd, offset, count)
+            }
+        }
+    }
+
+    fn get_db(&self) -> i64 {
+        match self {
+            Self::Single(connection) => connection.get_db(),
+            Self::Cluster { .. } => 0,
+        }
+    }
+}
+
+async fn connect_single(
+    auth: &RedisAuth,
+    host: &str,
+    port: u16,
+) -> Result<MultiplexedConnection, String> {
+    let client = redis::Client::open(auth.connection_info(host, port))
+        .map_err(|error| redis_error("Redis 配置无效", error))?;
     let mut connection = client
         .get_multiplexed_async_connection()
         .await
@@ -187,23 +353,158 @@ pub async fn connect(
     if pong != "PONG" {
         return Err(format!("Redis 响应异常: {pong}"));
     }
-
     Ok(connection)
+}
+
+async fn connect_cluster(
+    auth: &RedisAuth,
+    nodes: &[(String, u16)],
+) -> Result<ClusterConnection, String> {
+    let initial_nodes: Vec<ConnectionInfo> = nodes
+        .iter()
+        .map(|(host, port)| auth.connection_info(host, *port))
+        .collect();
+    let mut builder = ClusterClient::builder(initial_nodes);
+    if let Some(username) = &auth.username {
+        builder = builder.username(username.clone());
+    }
+    if let Some(password) = &auth.password {
+        builder = builder.password(password.clone());
+    }
+    if let Some(tls) = tls_mode(auth.tls) {
+        builder = builder.tls(tls);
+    }
+    let client = builder
+        .build()
+        .map_err(|error| redis_error("Redis Cluster 配置无效", error))?;
+    let mut connection = client
+        .get_async_connection()
+        .await
+        .map_err(|error| redis_error("Redis Cluster 连接失败", error))?;
+    let pong: String = redis::cmd("PING")
+        .query_async(&mut connection)
+        .await
+        .map_err(|error| redis_error("Redis Cluster 认证失败", error))?;
+    if pong != "PONG" {
+        return Err(format!("Redis 响应异常: {pong}"));
+    }
+    Ok(connection)
+}
+
+async fn connect_sentinel(
+    config: &ConnectionConfig,
+    auth: &RedisAuth,
+    nodes: &[(String, u16)],
+) -> Result<MultiplexedConnection, String> {
+    let master = config.redis_sentinel_master.trim();
+    if master.is_empty() {
+        return Err("Redis Sentinel 需要填写 Master 名称".to_string());
+    }
+    let sentinels: Vec<ConnectionInfo> = nodes
+        .iter()
+        .map(|(host, port)| auth.connection_info(host, *port))
+        .collect();
+    let mut sentinel = Sentinel::build(sentinels)
+        .map_err(|error| redis_error("Redis Sentinel 配置无效", error))?;
+    let node_info = SentinelNodeConnectionInfo {
+        tls_mode: tls_mode(auth.tls),
+        redis_connection_info: Some(RedisConnectionInfo {
+            db: 0,
+            username: auth.username.clone(),
+            password: auth.password.clone(),
+            ..Default::default()
+        }),
+    };
+    let client = sentinel
+        .async_master_for(master, Some(&node_info))
+        .await
+        .map_err(|error| redis_error("Redis Sentinel 查找 Master 失败", error))?;
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|error| redis_error("Redis 连接失败", error))?;
+    let pong: String = redis::cmd("PING")
+        .query_async(&mut connection)
+        .await
+        .map_err(|error| redis_error("Redis 认证失败", error))?;
+    if pong != "PONG" {
+        return Err(format!("Redis 响应异常: {pong}"));
+    }
+    Ok(connection)
+}
+
+/// Opens a connection according to the configured topology. `tunnel_target`
+/// is only used for standalone connections (SSH tunnels expose one local
+/// endpoint per connection).
+pub async fn open(
+    config: &ConnectionConfig,
+    password: Option<&str>,
+    tunnel_target: Option<(&str, u16)>,
+) -> Result<RedisConnection, String> {
+    let mode = connection_mode(config)?;
+    let auth = RedisAuth::from_config(config, password)?;
+    match mode {
+        RedisMode::Standalone => {
+            let (host, port) = tunnel_target.unwrap_or((config.host.as_str(), config.port));
+            Ok(RedisConnection::Single(
+                connect_single(&auth, host, port).await?,
+            ))
+        }
+        RedisMode::Cluster => {
+            if config.ssh_enabled {
+                return Err("Redis Cluster 不支持 SSH 隧道，请直连集群节点".to_string());
+            }
+            let nodes = config_nodes(config)?;
+            let connection = connect_cluster(&auth, &nodes).await?;
+            Ok(RedisConnection::Cluster { connection, auth })
+        }
+        RedisMode::Sentinel => {
+            if config.ssh_enabled {
+                return Err("Redis Sentinel 不支持 SSH 隧道，请直连 Sentinel 节点".to_string());
+            }
+            let nodes = config_nodes(config)?;
+            let connection = connect_sentinel(config, &auth, &nodes).await?;
+            Ok(RedisConnection::Single(connection))
+        }
+    }
 }
 
 pub async fn test_connection(
     config: &ConnectionConfig,
-    host: &str,
-    port: u16,
+    tunnel_target: Option<(&str, u16)>,
     password: Option<&str>,
 ) -> Result<(), String> {
-    let mut connection = connect(config, host, port, password).await?;
+    let mut connection = open(config, password, tunnel_target).await?;
     let database = database_index(config)?;
     ensure_database(&mut connection, database).await?;
     Ok(())
 }
 
-pub async fn ping(connection: &mut MultiplexedConnection) -> Result<String, String> {
+/// Returns raw `INFO` text for the server panel. The cluster client rewrites
+/// `INFO` into a map (its response policy is per-node), which cannot be read
+/// as a string, so read it from the first primary over a direct connection.
+pub async fn server_info(connection: &mut RedisConnection) -> Result<String, String> {
+    match connection {
+        RedisConnection::Single(single) => redis::cmd("INFO")
+            .query_async(single)
+            .await
+            .map_err(|error| redis_error("读取 Redis INFO 失败", error)),
+        RedisConnection::Cluster { connection, auth } => {
+            let masters = cluster_masters(connection).await?;
+            let (host, port) = masters
+                .first()
+                .cloned()
+                .ok_or_else(|| "Redis Cluster 未返回主节点地址".to_string())?;
+            let mut node = connect_single(auth, &host, port).await?;
+            redis::cmd("INFO")
+                .query_async(&mut node)
+                .await
+                .map_err(|error| redis_error("读取 Redis INFO 失败", error))
+        }
+    }
+}
+
+pub async fn ping(connection: &mut impl ConnectionLike) -> Result<String, String> {
     redis::cmd("PING")
         .query_async(connection)
         .await
@@ -237,7 +538,7 @@ fn parse_cluster_enabled(info: &str) -> bool {
     info.lines().any(|line| line.trim() == "cluster_enabled:1")
 }
 
-pub async fn cluster_enabled(connection: &mut MultiplexedConnection) -> bool {
+pub async fn cluster_enabled(connection: &mut impl ConnectionLike) -> bool {
     if let Ok(info) = redis::cmd("INFO")
         .arg("cluster")
         .query_async::<String>(connection)
@@ -256,7 +557,7 @@ pub async fn cluster_enabled(connection: &mut MultiplexedConnection) -> bool {
 }
 
 pub async fn ensure_database(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     database: i64,
 ) -> Result<i64, String> {
     if database < 0 {
@@ -276,7 +577,7 @@ pub async fn ensure_database(
 /// Explicit user-requested database switch. Unlike `ensure_database`, this
 /// always sends SELECT for standalone Redis, including switching back to db0.
 pub async fn switch_database(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     database: i64,
 ) -> Result<i64, String> {
     if database < 0 {
@@ -289,7 +590,32 @@ pub async fn switch_database(
 }
 
 pub async fn list_databases(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RedisConnection,
+) -> Result<RedisDatabases, String> {
+    match connection {
+        RedisConnection::Single(single) => list_databases_node(single).await,
+        RedisConnection::Cluster { connection, .. } => {
+            // Cluster has a single logical database. DBSIZE is aggregated
+            // across all primaries by the cluster client, and INFO keyspace
+            // only reports the randomly chosen node.
+            let size: i64 = redis::cmd("DBSIZE")
+                .query_async(connection)
+                .await
+                .map_err(|error| redis_error("读取 Redis Cluster 键数量失败", error))?;
+            Ok(RedisDatabases {
+                databases: vec![RedisDatabaseInfo {
+                    index: 0,
+                    keys: Some(size.max(0) as u64),
+                }],
+                count: 1,
+                cluster: true,
+            })
+        }
+    }
+}
+
+async fn list_databases_node(
+    connection: &mut impl ConnectionLike,
 ) -> Result<RedisDatabases, String> {
     let cluster = cluster_enabled(connection).await;
 
@@ -344,7 +670,7 @@ pub async fn list_databases(
 }
 
 pub async fn select_database(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     database: i64,
 ) -> Result<i64, String> {
     if database < 0 {
@@ -362,7 +688,7 @@ pub async fn select_database(
 }
 
 pub async fn scan_keys(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RedisConnection,
     pattern: Option<&str>,
     limit: Option<u32>,
     start_cursor: Option<u64>,
@@ -373,6 +699,22 @@ pub async fn scan_keys(
         .unwrap_or("*");
     let limit = limit.unwrap_or(500).clamp(1, 5000) as usize;
 
+    match connection {
+        RedisConnection::Single(single) => {
+            scan_keys_node(single, pattern, limit, start_cursor).await
+        }
+        RedisConnection::Cluster { connection, auth } => {
+            scan_keys_cluster(connection, auth, pattern, limit, start_cursor).await
+        }
+    }
+}
+
+async fn scan_keys_node(
+    connection: &mut impl ConnectionLike,
+    pattern: &str,
+    limit: usize,
+    start_cursor: Option<u64>,
+) -> Result<RedisScanResult, String> {
     let mut cursor = start_cursor.unwrap_or(0);
     let mut raw_keys: Vec<Vec<u8>> = Vec::new();
     let mut scanned = 0usize;
@@ -402,43 +744,193 @@ pub async fn scan_keys(
         }
     }
 
+    // The last SCAN batch can cross the limit after the cursor has already
+    // reached 0, so mirror the final truncation in `truncated`.
+    let truncated = truncated || raw_keys.len() > limit;
     raw_keys.truncate(limit);
-
-    let mut keys = Vec::with_capacity(raw_keys.len());
-    if !raw_keys.is_empty() {
-        let mut type_pipe = redis::pipe();
-        let mut ttl_pipe = redis::pipe();
-        for key in &raw_keys {
-            type_pipe.cmd("TYPE").arg(key.as_slice());
-            ttl_pipe.cmd("TTL").arg(key.as_slice());
-        }
-
-        let types: Vec<String> = type_pipe
-            .query_async(connection)
-            .await
-            .map_err(|error| redis_error("读取 Redis 键类型失败", error))?;
-        let ttls: Vec<i64> = ttl_pipe
-            .query_async(connection)
-            .await
-            .map_err(|error| redis_error("读取 Redis TTL 失败", error))?;
-
-        for (index, raw_key) in raw_keys.iter().enumerate() {
-            keys.push(RedisKeyEntry {
-                key: String::from_utf8_lossy(raw_key).to_string(),
-                key_type: types
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string()),
-                ttl: ttls.get(index).copied().unwrap_or(-2),
-            });
-        }
-    }
+    let keys = key_entries_node(connection, &raw_keys).await?;
 
     Ok(RedisScanResult {
         keys,
         scanned,
         truncated,
         cursor,
+    })
+}
+
+async fn key_entries_node(
+    connection: &mut impl ConnectionLike,
+    raw_keys: &[Vec<u8>],
+) -> Result<Vec<RedisKeyEntry>, String> {
+    if raw_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut type_pipe = redis::pipe();
+    let mut ttl_pipe = redis::pipe();
+    for key in raw_keys {
+        type_pipe.cmd("TYPE").arg(key.as_slice());
+        ttl_pipe.cmd("TTL").arg(key.as_slice());
+    }
+
+    let types: Vec<String> = type_pipe
+        .query_async(connection)
+        .await
+        .map_err(|error| redis_error("读取 Redis 键类型失败", error))?;
+    let ttls: Vec<i64> = ttl_pipe
+        .query_async(connection)
+        .await
+        .map_err(|error| redis_error("读取 Redis TTL 失败", error))?;
+
+    Ok(raw_keys
+        .iter()
+        .enumerate()
+        .map(|(index, raw_key)| RedisKeyEntry {
+            key: String::from_utf8_lossy(raw_key).to_string(),
+            key_type: types
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string()),
+            ttl: ttls.get(index).copied().unwrap_or(-2),
+        })
+        .collect())
+}
+
+/// Extracts unique primary node addresses from `CLUSTER SLOTS`.
+fn parse_cluster_slots(value: &Value) -> Vec<(String, u16)> {
+    let mut masters: Vec<(String, u16)> = Vec::new();
+    let Value::Array(ranges) = value else {
+        return masters;
+    };
+    for range in ranges {
+        let Value::Array(parts) = range else {
+            continue;
+        };
+        let Some(Value::Array(master)) = parts.get(2) else {
+            continue;
+        };
+        let host = match master.first() {
+            Some(Value::BulkString(bytes)) => String::from_utf8_lossy(bytes).to_string(),
+            Some(Value::SimpleString(text)) => text.clone(),
+            _ => continue,
+        };
+        let port = match master.get(1) {
+            Some(Value::Int(port)) if *port > 0 && *port <= u16::MAX as i64 => *port as u16,
+            Some(Value::BulkString(bytes)) => {
+                match String::from_utf8_lossy(bytes).parse::<u16>() {
+                    Ok(port) => port,
+                    Err(_) => continue,
+                }
+            }
+            _ => continue,
+        };
+        let host = host.trim().to_string();
+        // Empty host means the node did not announce an address; skip it and
+        // let the remaining ranges provide scan targets.
+        if host.is_empty() || port == 0 {
+            continue;
+        }
+        if !masters
+            .iter()
+            .any(|(item, item_port)| *item == host && *item_port == port)
+        {
+            masters.push((host, port));
+        }
+    }
+    masters
+}
+
+async fn cluster_masters(
+    connection: &mut ClusterConnection,
+) -> Result<Vec<(String, u16)>, String> {
+    let slots: Value = redis::cmd("CLUSTER")
+        .arg("SLOTS")
+        .query_async(connection)
+        .await
+        .map_err(|error| redis_error("读取 Redis Cluster 拓扑失败", error))?;
+    let masters = parse_cluster_slots(&slots);
+    if masters.is_empty() {
+        return Err(
+            "Redis Cluster 未返回主节点地址（CLUSTER SLOTS 为空），请检查节点的 cluster-announce-ip"
+                .to_string(),
+        );
+    }
+    Ok(masters)
+}
+
+// Cluster SCAN must run on every primary: the cluster client routes bare SCAN
+// to a random node, which would silently hide keys owned by other slots.
+async fn scan_keys_cluster(
+    connection: &mut ClusterConnection,
+    auth: &RedisAuth,
+    pattern: &str,
+    limit: usize,
+    _start_cursor: Option<u64>,
+) -> Result<RedisScanResult, String> {
+    let masters = cluster_masters(connection).await?;
+    let master_count = masters.len();
+    let mut raw_keys: Vec<Vec<u8>> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+
+    'masters: for (index, (host, port)) in masters.iter().enumerate() {
+        let mut node = connect_single(auth, host, *port).await?;
+        let mut cursor = 0u64;
+        loop {
+            let (next, batch): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(pattern)
+                .arg("COUNT")
+                .arg(200)
+                .query_async(&mut node)
+                .await
+                .map_err(|error| redis_error("扫描 Redis 键失败", error))?;
+            scanned += batch.len();
+            raw_keys.extend(batch);
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+            if raw_keys.len() >= limit {
+                truncated = true;
+                break 'masters;
+            }
+        }
+        if raw_keys.len() >= limit {
+            // Stop after this node; keys on later primaries are not scanned.
+            truncated = index + 1 < master_count;
+            break;
+        }
+    }
+
+    // A fully scanned last primary can still return more keys than the limit;
+    // report that truncation instead of showing "all loaded".
+    let truncated = truncated || raw_keys.len() > limit;
+    raw_keys.truncate(limit);
+    let mut keys = Vec::with_capacity(raw_keys.len());
+    for raw_key in &raw_keys {
+        let (key_type, ttl): (String, i64) = redis::pipe()
+            .cmd("TYPE")
+            .arg(raw_key.as_slice())
+            .cmd("TTL")
+            .arg(raw_key.as_slice())
+            .query_async(connection)
+            .await
+            .map_err(|error| redis_error("读取 Redis 键类型失败", error))?;
+        keys.push(RedisKeyEntry {
+            key: String::from_utf8_lossy(raw_key).to_string(),
+            key_type,
+            ttl,
+        });
+    }
+
+    Ok(RedisScanResult {
+        keys,
+        scanned,
+        truncated,
+        // A cluster scan always walks all primaries in one call; there is no
+        // resumable cursor because per-node cursors cannot be combined.
+        cursor: 0,
     })
 }
 
@@ -454,7 +946,7 @@ fn clamp_items(items: usize) -> bool {
 }
 
 pub async fn key_detail(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
 ) -> Result<RedisKeyDetail, String> {
     let key_bytes = key.as_bytes();
@@ -647,7 +1139,7 @@ pub async fn key_detail(
 /// Read-only key metadata for the right dock object panel. Unlike
 /// `key_detail`, it never reads the value bytes.
 pub async fn key_info(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
 ) -> Result<RedisKeyInfo, String> {
     let key_bytes = key.as_bytes();
@@ -718,7 +1210,7 @@ pub async fn key_info(
     })
 }
 
-pub async fn delete_key(connection: &mut MultiplexedConnection, key: &str) -> Result<u64, String> {
+pub async fn delete_key(connection: &mut impl ConnectionLike, key: &str) -> Result<u64, String> {
     redis::cmd("DEL")
         .arg(key.as_bytes())
         .query_async(connection)
@@ -727,7 +1219,7 @@ pub async fn delete_key(connection: &mut MultiplexedConnection, key: &str) -> Re
 }
 
 pub async fn set_ttl(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     ttl_seconds: Option<i64>,
 ) -> Result<i64, String> {
@@ -752,7 +1244,7 @@ pub async fn set_ttl(
 }
 
 pub async fn rename_key(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     new_key: &str,
     overwrite: bool,
@@ -786,7 +1278,7 @@ pub async fn rename_key(
 }
 
 pub async fn set_string(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     value: &str,
 ) -> Result<(), String> {
@@ -822,7 +1314,7 @@ pub async fn set_string(
 }
 
 pub async fn hash_set(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     field: &str,
     value: &str,
@@ -840,7 +1332,7 @@ pub async fn hash_set(
 }
 
 pub async fn hash_delete_field(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     field: &str,
 ) -> Result<u64, String> {
@@ -856,7 +1348,7 @@ pub async fn hash_delete_field(
 }
 
 pub async fn list_push(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     value: &str,
     left: bool,
@@ -870,7 +1362,7 @@ pub async fn list_push(
 }
 
 pub async fn list_set(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     index: i64,
     value: &str,
@@ -885,7 +1377,7 @@ pub async fn list_set(
 }
 
 pub async fn list_remove(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     value: &str,
 ) -> Result<u64, String> {
@@ -899,7 +1391,7 @@ pub async fn list_remove(
 }
 
 pub async fn set_add(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     member: &str,
 ) -> Result<u64, String> {
@@ -912,7 +1404,7 @@ pub async fn set_add(
 }
 
 pub async fn set_remove(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     member: &str,
 ) -> Result<u64, String> {
@@ -925,7 +1417,7 @@ pub async fn set_remove(
 }
 
 pub async fn zset_set(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     member: &str,
     score: f64,
@@ -943,7 +1435,7 @@ pub async fn zset_set(
 }
 
 pub async fn zset_remove(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     key: &str,
     member: &str,
 ) -> Result<u64, String> {
@@ -1065,7 +1557,7 @@ fn values_to_text(values: &[redis::Value]) -> String {
 }
 
 pub async fn run_command(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     input: &str,
 ) -> Result<RedisCommandResult, String> {
     let args = parse_command(input)?;
@@ -1090,7 +1582,7 @@ pub async fn run_command(
 }
 
 pub async fn slowlog_get(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl ConnectionLike,
     count: usize,
 ) -> Result<Vec<RedisSlowlogEntry>, String> {
     let count = count.clamp(1, 10_000);
@@ -1173,8 +1665,8 @@ fn parse_slowlog_entries(value: &redis::Value) -> Vec<RedisSlowlogEntry> {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_value, parse_cluster_enabled, parse_command, parse_keyspace, parse_slowlog_entries,
-        tls_enabled, RedisSlowlogEntry,
+        format_value, normalize_mode, parse_cluster_enabled, parse_cluster_slots, parse_command,
+        parse_keyspace, parse_nodes, parse_slowlog_entries, tls_enabled, RedisSlowlogEntry,
     };
 
     #[test]
@@ -1330,5 +1822,88 @@ mod tests {
         assert!(parse_slowlog_entries(&redis::Value::Array(vec![])).is_empty());
         assert!(parse_slowlog_entries(&redis::Value::Nil).is_empty());
         assert!(parse_slowlog_entries(&redis::Value::BulkString(b"oops".to_vec())).is_empty());
+    }
+
+    #[test]
+    fn normalizes_redis_topology_names() {
+        assert_eq!(normalize_mode("").unwrap(), "standalone");
+        assert_eq!(normalize_mode(" Standalone ").unwrap(), "standalone");
+        assert_eq!(normalize_mode("Cluster").unwrap(), "cluster");
+        assert_eq!(normalize_mode("SENTINEL").unwrap(), "sentinel");
+        assert!(normalize_mode("replica").is_err());
+    }
+
+    #[test]
+    fn parses_cluster_and_sentinel_node_lists() {
+        let nodes = parse_nodes(
+            "10.0.0.1:6379, 10.0.0.2\nredis://10.0.0.3:6380/0\n10.0.0.1:6379",
+            6379,
+        )
+        .unwrap();
+        assert_eq!(
+            nodes,
+            vec![
+                ("10.0.0.1".to_string(), 6379),
+                ("10.0.0.2".to_string(), 6379),
+                ("10.0.0.3".to_string(), 6380),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_node_userinfo_and_ipv6() {
+        assert_eq!(
+            parse_nodes("rediss://user:pass@cache.local:7000", 6379).unwrap(),
+            vec![("cache.local".to_string(), 7000)]
+        );
+        assert_eq!(
+            parse_nodes("[::1]:6380", 6379).unwrap(),
+            vec![("::1".to_string(), 6380)]
+        );
+        assert_eq!(
+            parse_nodes("cache.local", 6379).unwrap(),
+            vec![("cache.local".to_string(), 6379)]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_node_lists() {
+        assert!(parse_nodes("", 6379).is_err());
+        assert!(parse_nodes("host:0", 6379).is_err());
+        assert!(parse_nodes("host:99999", 6379).is_err());
+        assert!(parse_nodes("::1:6379", 6379).is_err());
+        assert!(parse_nodes("[::1:6379", 6379).is_err());
+    }
+
+    #[test]
+    fn extracts_unique_masters_from_cluster_slots() {
+        let master = |host: redis::Value, port: redis::Value| {
+            redis::Value::Array(vec![
+                redis::Value::Int(0),
+                redis::Value::Int(5460),
+                redis::Value::Array(vec![host, port]),
+            ])
+        };
+        let slots = redis::Value::Array(vec![
+            master(
+                redis::Value::BulkString(b"10.0.0.1".to_vec()),
+                redis::Value::Int(6379),
+            ),
+            master(redis::Value::SimpleString("10.0.0.2".to_string()), redis::Value::BulkString(b"6380".to_vec())),
+            master(
+                redis::Value::BulkString(b"10.0.0.1".to_vec()),
+                redis::Value::Int(6379),
+            ),
+            master(redis::Value::BulkString(b"".to_vec()), redis::Value::Int(6379)),
+            redis::Value::Int(1),
+        ]);
+        assert_eq!(
+            parse_cluster_slots(&slots),
+            vec![
+                ("10.0.0.1".to_string(), 6379),
+                ("10.0.0.2".to_string(), 6380),
+            ]
+        );
+        assert!(parse_cluster_slots(&redis::Value::Nil).is_empty());
     }
 }

@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { loadCsvFormulaGuard } from "./csv-safety";
+import type { ExportMaskRule } from "./export-mask";
 import type {
   BackupJob,
   BackupRun,
@@ -838,6 +839,7 @@ export function exportObject(
   withHeader: boolean,
   operationId: string,
   formulaGuard: boolean = loadCsvFormulaGuard(),
+  maskRules: ExportMaskRule[] | null = null,
 ): Promise<number> {
   return invoke("export_object", {
     connectionId,
@@ -849,6 +851,7 @@ export function exportObject(
     withHeader,
     operationId,
     formulaGuard,
+    maskRules,
   });
 }
 
@@ -1117,6 +1120,8 @@ export interface TableExportRowsRequest {
   operationId: string;
   /// Prefix spreadsheet formula triggers in CSV text (defaults to the user setting).
   formulaGuard?: boolean;
+  /// Column masking rules applied while streaming rows to disk.
+  maskRules?: ExportMaskRule[] | null;
 }
 
 export function exportTableRows(
@@ -1135,6 +1140,7 @@ export function exportTableRows(
     columns: request.columns,
     operationId: request.operationId,
     formulaGuard: request.formulaGuard ?? loadCsvFormulaGuard(),
+    maskRules: request.maskRules ?? null,
   });
 }
 

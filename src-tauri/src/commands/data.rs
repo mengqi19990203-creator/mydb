@@ -2,6 +2,7 @@ use super::query::ensure_query_allowed;
 use super::{AppState, driver_for, ensure_writable};
 use crate::conditional_update;
 use crate::db::DatabaseDriver;
+use crate::export_mask::{ExportMaskRule, ExportMasks};
 use crate::models::{
     ColumnInfo, ColumnValue, ConditionalUpdatePreview, ConditionalUpdateResult, ErDiagram,
     PendingTableChange, ScopeForeignKey, TableChangeResult, TableRows, TableSort, TableStructure,
@@ -431,6 +432,7 @@ pub async fn export_object(
     with_header: Option<bool>,
     operation_id: Option<String>,
     formula_guard: Option<bool>,
+    mask_rules: Option<Vec<ExportMaskRule>>,
 ) -> Result<u64, String> {
     ensure_table(&name)?;
     if path.trim().is_empty() {
@@ -465,6 +467,7 @@ pub async fn export_object(
         limit,
         with_header.unwrap_or(true),
         formula_guard.unwrap_or(true),
+        mask_rules.as_deref(),
         &cancel,
     )
     .await;
@@ -573,6 +576,7 @@ async fn export_stream(
     limit: Option<u64>,
     with_header: bool,
     formula_guard: bool,
+    mask_rules: Option<&[ExportMaskRule]>,
     cancel: &AtomicBool,
 ) -> Result<u64, String> {
     let columns = driver.list_columns(name).await?;
@@ -582,6 +586,7 @@ async fn export_stream(
         None
     };
     let column_names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+    let masks = ExportMasks::compile(&column_names, mask_rules)?;
 
     let mysql = database_kind == "mysql";
     let cancelled = || cancel.load(Ordering::Relaxed);
@@ -604,6 +609,7 @@ async fn export_stream(
                     if cancelled() {
                         return Err("导出已取消".to_string());
                     }
+                    let row = masks.apply_to_owned(row);
                     writer
                         .write_record(
                             row.iter()
@@ -645,6 +651,7 @@ async fn export_stream(
                     if cancelled() {
                         return Err("导出已取消".to_string());
                     }
+                    let row = masks.apply_to_owned(row);
                     let separator = if first {
                         first = false;
                         "\n    "
@@ -693,24 +700,52 @@ async fn export_stream(
                 writeln!(out, "{ddl};").map_err(|error| format!("写入 SQL 失败: {error}"))?;
                 writeln!(out).map_err(|error| format!("写入 SQL 失败: {error}"))?;
             }
+            /// Batch multi-row INSERTs keep the exported script compact for
+            /// large tables while staying valid for SQLite / MySQL / Postgres.
+            const SQL_ROWS_PER_INSERT: usize = 500;
+            const SQL_MAX_INSERT_BYTES: usize = 1_000_000;
+            let mut batch: Vec<String> = Vec::new();
+            let mut batch_bytes = 0usize;
+            let flush_batch = |batch: &mut Vec<String>,
+                               batch_bytes: &mut usize,
+                               out: &mut std::io::BufWriter<std::fs::File>|
+             -> Result<(), String> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                writeln!(out, "INSERT INTO {table_ident} ({column_list}) VALUES")
+                    .map_err(|error| format!("写入 SQL 失败: {error}"))?;
+                for (index, values) in batch.iter().enumerate() {
+                    let suffix = if index + 1 == batch.len() { ";" } else { "," };
+                    writeln!(out, "  ({values}){suffix}")
+                        .map_err(|error| format!("写入 SQL 失败: {error}"))?;
+                }
+                batch.clear();
+                *batch_bytes = 0;
+                Ok(())
+            };
             let count = driver
                 .export_rows(name, limit, &mut |row| {
                     if cancelled() {
                         return Err("导出已取消".to_string());
                     }
+                    let row = masks.apply_to_owned(row);
                     let values = row
                         .iter()
                         .map(|value| sql_literal(value, database_kind))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    writeln!(
-                        out,
-                        "INSERT INTO {table_ident} ({column_list}) VALUES ({values});"
-                    )
-                    .map_err(|error| format!("写入 SQL 失败: {error}"))?;
+                    batch_bytes += values.len();
+                    batch.push(values);
+                    if batch.len() >= SQL_ROWS_PER_INSERT
+                        || batch_bytes >= SQL_MAX_INSERT_BYTES
+                    {
+                        flush_batch(&mut batch, &mut batch_bytes, &mut out)?;
+                    }
                     Ok(())
                 })
                 .await?;
+            flush_batch(&mut batch, &mut batch_bytes, &mut out)?;
             out.flush()
                 .map_err(|error| format!("写入 SQL 失败: {error}"))?;
             out.get_ref()
@@ -757,6 +792,7 @@ async fn export_stream(
                             return Err("XLSX 单文件最多支持 200,000 行，请改用 CSV 导出全部数据"
                                 .to_string());
                         }
+                        let row = masks.apply_to_owned(row);
                         let row_number = data_start + count as u32;
                         for (index, value) in row.iter().enumerate() {
                             if index >= columns.len() {
@@ -1118,16 +1154,16 @@ pub async fn import_csv(
         return Err("CSV 没有可导入的列".to_string());
     }
 
-    let mut inserted = 0u64;
-    for record in reader.records() {
+    let mut prepared: Vec<(usize, Vec<ColumnValue>)> = Vec::new();
+    for (index, record) in reader.records().enumerate() {
         let record = record.map_err(|error| format!("读取 CSV 行失败: {error}"))?;
         let mut values = Vec::new();
 
-        for (index, header) in headers.iter().enumerate() {
+        for (column, header) in headers.iter().enumerate() {
             if header.is_empty() {
                 continue;
             }
-            let cell = record.get(index).unwrap_or_default();
+            let cell = record.get(column).unwrap_or_default();
             let value = if cell.is_empty() {
                 Value::Null
             } else {
@@ -1143,11 +1179,10 @@ pub async fn import_csv(
             continue;
         }
 
-        driver.insert_row(&table, &values).await?;
-        inserted += 1;
+        prepared.push((index + 1, values));
     }
 
-    Ok(inserted)
+    insert_rows_batched(driver.as_ref(), &table, prepared).await
 }
 
 #[tauri::command]
@@ -1164,10 +1199,13 @@ pub async fn import_json(
     }
 
     ensure_writable(&app, &connection_id)?;
-    let text =
-        std::fs::read_to_string(&path).map_err(|error| format!("读取 JSON 文件失败: {error}"))?;
-    let parsed: Value =
-        serde_json::from_str(&text).map_err(|error| format!("解析 JSON 失败: {error}"))?;
+    let parsed: Value = tokio::task::spawn_blocking(move || {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("读取 JSON 文件失败: {error}"))?;
+        serde_json::from_str(&text).map_err(|error| format!("解析 JSON 失败: {error}"))
+    })
+    .await
+    .map_err(|error| format!("读取 JSON 任务失败: {error}"))??;
     let rows = match parsed {
         Value::Array(rows) => rows,
         Value::Object(mut map) => map
@@ -1181,7 +1219,7 @@ pub async fn import_json(
     let columns = driver.list_columns(&table).await?;
     let allowed: HashSet<String> = columns.iter().map(|column| column.name.clone()).collect();
 
-    let mut inserted = 0u64;
+    let mut prepared: Vec<(usize, Vec<ColumnValue>)> = Vec::new();
     for (index, row) in rows.into_iter().enumerate() {
         let object = row
             .as_object()
@@ -1204,10 +1242,42 @@ pub async fn import_json(
         if values.is_empty() {
             continue;
         }
-        driver.insert_row(&table, &values).await?;
-        inserted += 1;
+        prepared.push((index + 1, values));
     }
 
+    insert_rows_batched(driver.as_ref(), &table, prepared).await
+}
+
+/// Rows loaded by the tree-level CSV / JSON importer. Each batch runs in one
+/// transaction, so a failure rolls back only the current batch while earlier
+/// batches stay committed (the documented import behaviour).
+const IMPORT_BATCH_ROWS: usize = 500;
+
+async fn insert_rows_batched(
+    driver: &dyn DatabaseDriver,
+    table: &str,
+    rows: Vec<(usize, Vec<ColumnValue>)>,
+) -> Result<u64, String> {
+    let mut inserted = 0u64;
+    for chunk in rows.chunks(IMPORT_BATCH_ROWS) {
+        let first = chunk.first().map(|(line, _)| *line).unwrap_or(0);
+        let last = chunk.last().map(|(line, _)| *line).unwrap_or(0);
+        let changes: Vec<PendingTableChange> = chunk
+            .iter()
+            .map(|(_, values)| PendingTableChange {
+                kind: "insert".to_string(),
+                keys: Vec::new(),
+                changes: Vec::new(),
+                values: values.clone(),
+                single_row: false,
+            })
+            .collect();
+        driver
+            .apply_table_changes(table, &changes)
+            .await
+            .map_err(|error| format!("导入第 {first}~{last} 条记录失败: {error}"))?;
+        inserted += changes.len() as u64;
+    }
     Ok(inserted)
 }
 

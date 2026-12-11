@@ -9,6 +9,7 @@ mod conditional_update;
 mod csv_guard;
 mod database_search;
 mod db;
+mod export_mask;
 mod flavor;
 mod history;
 mod keychain;
@@ -431,7 +432,7 @@ pub fn run() {
         }
     });
 
-    builder
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -626,6 +627,12 @@ pub fn run() {
             commands::mongo_delete_gridfs_file,
             commands::mongo_console_execute,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let _ = history::flush(app_handle);
+        }
+    });
 }

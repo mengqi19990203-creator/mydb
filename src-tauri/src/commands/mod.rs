@@ -64,8 +64,8 @@ pub use xlsx::*;
 
 use crate::db::DatabaseDriver;
 use crate::db::DatabaseSession;
+use crate::redis_client::RedisConnection;
 use crate::ssh::SshTunnel;
-use ::redis::aio::MultiplexedConnection;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -92,7 +92,7 @@ pub struct RunningQuery {
 #[derive(Default)]
 pub struct AppState {
     pub drivers: Mutex<HashMap<String, Arc<dyn DatabaseDriver>>>,
-    pub redis_clients: Mutex<HashMap<String, MultiplexedConnection>>,
+    pub redis_clients: Mutex<HashMap<String, RedisConnection>>,
     /// SSH tunnels forwarding Redis traffic, kept alive with the cached client.
     pub redis_tunnels: Mutex<HashMap<String, SshTunnel>>,
     /// Last Redis logical database selected for a connection, reapplied when

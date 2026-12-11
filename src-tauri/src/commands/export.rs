@@ -1,5 +1,6 @@
 use super::{AppState, comment_line, driver_for};
 use crate::db::DatabaseDriver;
+use crate::export_mask::{ExportMaskRule, ExportMasks};
 use crate::models::{
     DatabaseExportFailure, DatabaseExportOptions, DatabaseExportProgress, DatabaseExportSummary,
     ExportObject, ForeignKeyInfo, TableExportProgress, TableSort,
@@ -440,6 +441,7 @@ pub async fn export_table_rows(
     with_header: bool,
     target_table: Option<String>,
     columns: Option<Vec<String>>,
+    mask_rules: Option<Vec<ExportMaskRule>>,
     operation_id: Option<String>,
     formula_guard: Option<bool>,
 ) -> Result<u64, String> {
@@ -467,11 +469,13 @@ pub async fn export_table_rows(
     }
     let (columns, column_indices) =
         select_export_columns(&all_columns, columns.as_deref())?;
+    let masks = ExportMasks::compile(&columns, mask_rules.as_deref())?;
     let pick = |row: &[serde_json::Value]| -> Vec<serde_json::Value> {
-        column_indices
+        let selected = column_indices
             .iter()
             .map(|index| row.get(*index).cloned().unwrap_or(serde_json::Value::Null))
-            .collect()
+            .collect();
+        masks.apply_to_owned(selected)
     };
     let operation_id = operation_id
         .clone()

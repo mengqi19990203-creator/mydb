@@ -722,15 +722,6 @@ function isRowDeleted(row: unknown[]): boolean {
   return index >= 0 && Boolean(props.editDeleted?.includes(index));
 }
 
-function hasOverride(row: unknown[], colIndex: number): boolean {
-  const index = rowIndexAt(row);
-  if (index < 0 || !props.editOverrides) return false;
-  return Object.prototype.hasOwnProperty.call(
-    props.editOverrides,
-    `${index}:${colIndex}`,
-  );
-}
-
 function effectiveCell(row: unknown[], colIndex: number): unknown {
   const index = rowIndexAt(row);
   if (index >= 0 && props.editOverrides) {
@@ -1050,12 +1041,79 @@ const {
   overscan: 10,
 });
 
-const virtualRows = computed(() => {
-  const list = sortedRows.value.slice(virtualStart.value, virtualEnd.value);
-  return list.map((row, offset) => ({
-    row,
-    index: virtualStart.value + offset,
-  }));
+interface GridCellModel {
+  index: number;
+  text: string;
+  title: string;
+  warning: boolean;
+  isNull: boolean;
+  isNumber: boolean;
+  edited: boolean;
+  editable: boolean;
+  frozen: boolean;
+  frozenBoundary: boolean;
+  left: number | undefined;
+}
+
+interface GridRowModel {
+  row: unknown[];
+  index: number;
+  deleted: boolean;
+  cells: GridCellModel[];
+}
+
+/// Formatting, override lookup and title building used to run several times
+/// per cell in the template (class, title, content). Do it once per visible
+/// row instead; selection / active-cell highlights stay dynamic and cheap.
+const virtualRows = computed<GridRowModel[]>(() => {
+  const rows = sortedRows.value;
+  const columns = visibleColumns.value;
+  const origins = originalRowIndex.value;
+  const overrides = props.editOverrides;
+  const deletedRows = props.editDeleted;
+  const editColumns = props.editColumns;
+  const frozen = new Set(frozenIndices.value);
+  const frozenEdge = lastFrozenIndex.value;
+  const lefts = frozenLeft.value;
+  const result: GridRowModel[] = [];
+
+  for (let index = virtualStart.value; index < virtualEnd.value; index += 1) {
+    const row = rows[index];
+    if (!row) continue;
+    const originalIndex = origins.get(row) ?? -1;
+    const deleted =
+      originalIndex >= 0 && Boolean(deletedRows?.includes(originalIndex));
+
+    const cells = columns.map((column): GridCellModel => {
+      const key = `${originalIndex}:${column.index}`;
+      const edited =
+        originalIndex >= 0 &&
+        Boolean(
+          overrides &&
+            Object.prototype.hasOwnProperty.call(overrides, key),
+        );
+      const value = edited && overrides ? overrides[key] : row[column.index];
+      const display = displayCell(value, column.index);
+      return {
+        index: column.index,
+        text: display.text,
+        title: display.warning
+          ? `${display.text} · ${display.warning}`
+          : display.text,
+        warning: Boolean(display.warning),
+        isNull: value === null || value === undefined,
+        isNumber: typeof value === "number",
+        edited,
+        editable: Boolean(props.editable && editColumns?.[column.index]),
+        frozen: frozen.has(column.index),
+        frozenBoundary: column.index === frozenEdge,
+        left: lefts[column.index],
+      };
+    });
+
+    result.push({ row, index, deleted, cells });
+  }
+  return result;
 });
 
 const formatMap = computed(() => {
@@ -1091,15 +1149,6 @@ function displayCell(value: unknown, index: number): { text: string; warning: st
 
 function formatCellForColumn(value: unknown, index: number): string {
   return displayCell(value, index).text;
-}
-
-function formatWarningForColumn(value: unknown, index: number): string | null {
-  return displayCell(value, index).warning;
-}
-
-function cellTitle(value: unknown, index: number): string {
-  const formatted = displayCell(value, index);
-  return formatted.warning ? `${formatted.text} · ${formatted.warning}` : formatted.text;
 }
 
 function openColumnFormat(index: number) {
@@ -1253,10 +1302,6 @@ function closeSearch() {
 }
 
 const formatCell = formatGridCell;
-
-function isNull(value: unknown): boolean {
-  return value === null || value === undefined;
-}
 
 function copyValue(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -2126,74 +2171,61 @@ onBeforeUnmount(() => {
           v-for="entry in virtualRows"
           :key="entry.index"
           class="data-row"
-          :class="{ 'grid-row-deleted': isRowDeleted(entry.row) }"
+          :class="{ 'grid-row-deleted': entry.deleted }"
         >
           <td class="row-index">{{ entry.index + 1 }}</td>
           <td
-            v-for="column in visibleColumns"
-            :key="column.index"
+            v-for="cell in entry.cells"
+            :key="cell.index"
             :class="{
-              null: isNull(effectiveCell(entry.row, column.index)),
-              num: typeof effectiveCell(entry.row, column.index) === 'number',
-              'grid-cell-edited': hasOverride(entry.row, column.index),
-              'grid-cell-editable':
-                editable && Boolean(editColumns?.[column.index]),
+              null: cell.isNull,
+              num: cell.isNumber,
+              'grid-cell-edited': cell.edited,
+              'grid-cell-editable': cell.editable,
               'menu-target':
                 cellMenu?.rowIndex === entry.index &&
-                cellMenu?.colIndex === column.index,
+                cellMenu?.colIndex === cell.index,
               'grid-match-active':
                 currentMatch?.rowIndex === entry.index &&
-                currentMatch?.columnIndex === column.index,
-              'frozen-cell': frozenIndices.includes(column.index),
-              'frozen-boundary': column.index === lastFrozenIndex,
-              'grid-selected': isGridSelected(entry.index, column.index),
-              'grid-active-cell': isActiveCell(entry.index, column.index),
-              'format-cell-warning': Boolean(
-                formatWarningForColumn(
-                  effectiveCell(entry.row, column.index),
-                  column.index,
-                ),
-              ),
+                currentMatch?.columnIndex === cell.index,
+              'frozen-cell': cell.frozen,
+              'frozen-boundary': cell.frozenBoundary,
+              'grid-selected': isGridSelected(entry.index, cell.index),
+              'grid-active-cell': isActiveCell(entry.index, cell.index),
+              'format-cell-warning': cell.warning,
             }"
             :style="
-              frozenLeft[column.index] !== undefined
-                ? { left: `${frozenLeft[column.index]}px` }
+              cell.left !== undefined
+                ? { left: `${cell.left}px` }
                 : undefined
             "
-            :title="
-              cellTitle(effectiveCell(entry.row, column.index), column.index)
-            "
+            :title="cell.title"
             tabindex="-1"
-            :data-cell="`${entry.index}:${column.index}`"
-            @mousedown="onCellMouseDown($event, entry.index, column.index)"
-            @mouseenter="onCellMouseEnter(entry.index, column.index)"
-            @dblclick="onCellDoubleClick(entry.index, column.index)"
+            :data-cell="`${entry.index}:${cell.index}`"
+            @mousedown="onCellMouseDown($event, entry.index, cell.index)"
+            @mouseenter="onCellMouseEnter(entry.index, cell.index)"
+            @dblclick="onCellDoubleClick(entry.index, cell.index)"
             @contextmenu.prevent="
-              openCellMenu($event, entry.index, column.index)
+              openCellMenu($event, entry.index, cell.index)
             "
           >
             <template
               v-if="
-                !hasOverride(entry.row, column.index) &&
-                highlightFor(entry.index, column.index)
+                !cell.edited &&
+                highlightFor(entry.index, cell.index)
               "
             >
               <span
                 v-for="(segment, segmentIndex) in highlightFor(
                   entry.index,
-                  column.index,
+                  cell.index,
                 ) ?? []"
                 :key="segmentIndex"
                 :class="{ 'grid-match': segment.match }"
               >{{ segment.text }}</span>
             </template>
             <template v-else>
-              {{
-                formatCellForColumn(
-                  effectiveCell(entry.row, column.index),
-                  column.index,
-                )
-              }}
+              {{ cell.text }}
             </template>
           </td>
           <td

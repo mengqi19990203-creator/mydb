@@ -3,7 +3,15 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import Icon from "./Icon.vue";
+import ExportMaskEditor from "./ExportMaskEditor.vue";
 import * as api from "../lib/api";
+import {
+  loadExportMask,
+  maskExportRows,
+  maskRuleIssue,
+  saveExportMask,
+  type ExportMaskRule,
+} from "../lib/export-mask";
 import {
   rowsToCsv,
   rowsToJson,
@@ -48,6 +56,8 @@ const progressRows = ref(0);
 const progressBytes = ref(0);
 const operationId = ref("");
 const completed = ref<{ path: string; rows: number } | null>(null);
+const maskRules = ref<ExportMaskRule[]>([]);
+const maskEnabled = ref(false);
 let unlisten: UnlistenFn | undefined;
 
 const hiddenColumnCount = computed(
@@ -69,11 +79,13 @@ const activeIndices = computed(() =>
   activeColumns.value.map((column) => props.columns.indexOf(column)),
 );
 function project(rows: unknown[][]): unknown[][] {
-  return rows.map((row) =>
+  const projected = rows.map((row) =>
     activeIndices.value.map((index) =>
       index >= 0 ? (row[index] ?? null) : null,
     ),
   );
+  if (!maskEnabled.value || !maskRules.value.length) return projected;
+  return maskExportRows(activeColumns.value, projected, maskRules.value);
 }
 const pageRowsView = computed(() => project(props.pageRows));
 const selectedRowsView = computed(() => project(props.selectedRows));
@@ -99,6 +111,10 @@ const sqlMissingHidden = computed(
 const formatIssue = computed(() => {
   if (range.value === "all") return allReason.value;
   if (!rowCount.value) return "当前范围没有可导出的行";
+  if (maskEnabled.value) {
+    const issue = maskRuleIssue(props.columns, maskRules.value);
+    if (issue) return issue;
+  }
   if (format.value === "xlsx" && rowCount.value > 200_000) {
     return "XLSX 单文件最多 200,000 行，请改用 CSV";
   }
@@ -139,6 +155,9 @@ function reset() {
   progressBytes.value = 0;
   operationId.value = "";
   completed.value = null;
+  const mask = loadExportMask(props.connectionId, props.table, props.columns);
+  maskRules.value = mask.rules;
+  maskEnabled.value = mask.enabled;
 }
 
 watch(
@@ -176,6 +195,10 @@ async function exportRows() {
     ],
   });
   if (typeof chosen !== "string") return;
+  saveExportMask(props.connectionId, props.table, props.columns, {
+    enabled: maskEnabled.value,
+    rules: maskRules.value,
+  });
   saving.value = true;
   error.value = "";
   completed.value = null;
@@ -202,6 +225,7 @@ async function exportRows() {
           activeColumns.value.length === props.columns.length
             ? null
             : [...activeColumns.value],
+        maskRules: maskEnabled.value ? maskRules.value : [],
         operationId: id,
       });
     } else {
@@ -221,12 +245,12 @@ async function exportRows() {
       } else {
         const contents =
           format.value === "csv"
-            ? rowsToCsv(data, props.columns, withHeader.value)
+            ? rowsToCsv(data, activeColumns.value, withHeader.value)
             : format.value === "json"
-              ? rowsToJson(data, props.columns, props.table)
+              ? rowsToJson(data, activeColumns.value, props.table)
               : rowsToSql(
                   data,
-                  props.columns,
+                  activeColumns.value,
                   targetTable.value.trim() || props.table,
                   props.driver,
                 );
@@ -365,6 +389,14 @@ onBeforeUnmount(() => {
       <p v-if="sqlMissingHidden" class="data-message warning import-message">
         当前有 {{ hiddenColumnCount }} 个隐藏列，SQL INSERT 只会包含可见列；如需完整字段，请勾选「包含隐藏列」。
       </p>
+
+      <ExportMaskEditor
+        v-model:rules="maskRules"
+        v-model:enabled="maskEnabled"
+        :columns="columns"
+        :rows="pageRows"
+        :disabled="saving"
+      />
 
       <div v-if="saving || progressRows" class="table-export-progress">
         <span>

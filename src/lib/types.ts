@@ -24,6 +24,12 @@ export interface ConnectionConfig {
   mongoAuthSource?: string;
   mongoUriMode?: boolean;
   mongoUri?: string;
+  /** Redis topology: standalone (default), cluster or sentinel. */
+  redisMode?: "standalone" | "cluster" | "sentinel";
+  /** Redis Cluster seed nodes or Sentinel nodes, one host:port per line. */
+  redisNodes?: string;
+  /** Sentinel master name, only used in sentinel mode. */
+  redisSentinelMaster?: string;
   sslMode: SslMode;
   sslCaPath: string;
   sslClientCertPath: string;

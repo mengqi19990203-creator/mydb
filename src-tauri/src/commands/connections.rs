@@ -674,7 +674,12 @@ pub async fn connection_info(
                 dsn_database
             ),
             "redis" => format!(
-                "redis-cli{} -h {} -p {} -n {}",
+                "redis-cli{}{} -h {} -p {} -n {}",
+                if config.redis_mode == "cluster" {
+                    " -c"
+                } else {
+                    ""
+                },
                 if redis_tls_enabled(&config) {
                     " --tls"
                 } else {
@@ -699,6 +704,17 @@ pub async fn connection_info(
         },
     };
 
+    if config.driver == "redis" && config.redis_mode != "standalone" {
+        let nodes = config.redis_nodes.replace('\n', "\n# ");
+        if config.redis_mode == "cluster" {
+            text.push_str(&format!("\n# Redis Cluster 种子节点:\n# {nodes}\n# 客户端需带 -c 才会跟随 MOVED / ASK 重定向"));
+        } else {
+            text.push_str(&format!(
+                "\n# Redis Sentinel 节点:\n# {nodes}\n# master: {}",
+                config.redis_sentinel_master
+            ));
+        }
+    }
     if config.ssh_enabled {
         text.push_str(&format!(
             "\n# via ssh {}@{}:{}",
@@ -1104,12 +1120,21 @@ pub async fn test_connection(
             Some(value) if !value.is_empty() => Some(value),
             _ => password_for(&state, &config, "db").await?,
         };
-        let (host, port, tunnel) =
-            connection_target(&state, &config, ssh_password, ssh_key_passphrase).await?;
-        let result =
-            crate::redis_client::test_connection(&config, &host, port, password.as_deref()).await;
-        drop(tunnel);
-        result?;
+        let mode = crate::redis_client::connection_mode(&config)?;
+        if mode == crate::redis_client::RedisMode::Standalone {
+            let (host, port, tunnel) =
+                connection_target(&state, &config, ssh_password, ssh_key_passphrase).await?;
+            let result = crate::redis_client::test_connection(
+                &config,
+                Some((&host, port)),
+                password.as_deref(),
+            )
+            .await;
+            drop(tunnel);
+            result?;
+        } else {
+            crate::redis_client::test_connection(&config, None, password.as_deref()).await?;
+        }
         return Ok(TestConnectionInfo::default());
     }
 
@@ -1560,24 +1585,79 @@ fn validate_config(config: &mut ConnectionConfig) -> Result<(), String> {
             }
         }
         "redis" => {
-            if config.host.is_empty() {
-                return Err("主机不能为空".to_string());
-            }
-            if config.port == 0 {
-                config.port = 6379;
-            }
-            config.database = config.database.trim().to_string();
-            if config.database.is_empty() {
-                config.database = "0".to_string();
-            } else {
-                let db = config
-                    .database
-                    .parse::<i64>()
-                    .map_err(|_| "Redis 数据库编号必须是整数".to_string())?;
-                if db < 0 {
-                    return Err("Redis 数据库编号不能为负数".to_string());
+            config.redis_mode = crate::redis_client::normalize_mode(&config.redis_mode)?.to_string();
+            config.redis_nodes = config.redis_nodes.trim().to_string();
+            config.redis_sentinel_master = config.redis_sentinel_master.trim().to_string();
+            if config.redis_mode == "standalone" {
+                config.redis_nodes.clear();
+                config.redis_sentinel_master.clear();
+                if config.host.is_empty() {
+                    return Err("主机不能为空".to_string());
                 }
-                config.database = db.to_string();
+                if config.port == 0 {
+                    config.port = 6379;
+                }
+                if config.database.is_empty() {
+                    config.database = "0".to_string();
+                } else {
+                    let db = config
+                        .database
+                        .parse::<i64>()
+                        .map_err(|_| "Redis 数据库编号必须是整数".to_string())?;
+                    if db < 0 {
+                        return Err("Redis 数据库编号不能为负数".to_string());
+                    }
+                    config.database = db.to_string();
+                }
+            } else {
+                if config.ssh_enabled {
+                    return Err(
+                        "Redis Cluster / Sentinel 不支持 SSH 隧道，请直连节点".to_string(),
+                    );
+                }
+                let nodes =
+                    crate::redis_client::parse_nodes(&config.redis_nodes, 6379)?;
+                if nodes.is_empty() {
+                    return Err("请至少填写一个 Redis 节点".to_string());
+                }
+                // Persist a canonical one-per-line list; host / port mirror
+                // the first seed so the connection list shows a real address.
+                config.redis_nodes = nodes
+                    .iter()
+                    .map(|(host, port)| {
+                        if host.contains(':') {
+                            format!("[{host}]:{port}")
+                        } else {
+                            format!("{host}:{port}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                config.host = nodes[0].0.clone();
+                config.port = nodes[0].1;
+                if config.redis_mode == "sentinel" {
+                    if config.redis_sentinel_master.is_empty() {
+                        return Err("Sentinel 需要填写 Master 名称".to_string());
+                    }
+                    if config.database.is_empty() {
+                        config.database = "0".to_string();
+                    } else {
+                        let db = config
+                            .database
+                            .parse::<i64>()
+                            .map_err(|_| "Redis 数据库编号必须是整数".to_string())?;
+                        if db < 0 {
+                            return Err("Redis 数据库编号不能为负数".to_string());
+                        }
+                        config.database = db.to_string();
+                    }
+                } else {
+                    if !config.database.is_empty() && config.database != "0" {
+                        return Err("Redis Cluster 只支持数据库 0".to_string());
+                    }
+                    config.database = "0".to_string();
+                    config.redis_sentinel_master.clear();
+                }
             }
             config.ssl_mode = match config.ssl_mode.trim().to_ascii_lowercase().as_str() {
                 "" | "disabled" => "disabled".to_string(),

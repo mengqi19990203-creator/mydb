@@ -16,6 +16,7 @@ import PromptDialog from "./PromptDialog.vue";
 import * as api from "../lib/api";
 import type { ExportFormat } from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
+import type { ExportMaskRule } from "../lib/export-mask";
 import {
   buildGeneratedSql,
   qualifiedDisplayName,
@@ -945,6 +946,7 @@ async function confirmExport(
   format: ExportFormat,
   limit: number | null,
   withHeader: boolean,
+  maskRules: ExportMaskRule[],
 ) {
   const table = exportTarget.value;
   exportOpen.value = false;
@@ -994,6 +996,8 @@ async function confirmExport(
       limit,
       withHeader,
       operationId,
+      undefined,
+      maskRules,
     );
     flashToast(
       format === "ddl" ? "已导出 DDL" : `已导出 ${count} 行`,
@@ -1680,6 +1684,7 @@ watch(
   />
 
   <ExportDialog
+    :connection-id="connectionId"
     :open="exportOpen"
     :kind="exportTarget?.kind ?? 'table'"
     :name="exportTarget?.name ?? ''"

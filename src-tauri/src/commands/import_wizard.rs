@@ -412,14 +412,19 @@ pub async fn preview_import_file(
     if path.trim().is_empty() {
         return Err("请选择导入文件".to_string());
     }
-    let tabular = read_tabular(&path, &format, &options)?;
+    let excel = format == "xlsx" || format == "excel";
+    let tabular = tokio::task::spawn_blocking({
+        let format = format.clone();
+        move || read_tabular(&path, &format, &options)
+    })
+    .await
+    .map_err(|error| format!("读取导入文件任务失败: {error}"))??;
     let rows = tabular
         .rows
         .iter()
         .take(20)
         .map(|(_, row)| row.clone())
         .collect();
-    let excel = format == "xlsx" || format == "excel";
     Ok(ImportPreview {
         columns: tabular.columns,
         rows,
@@ -462,7 +467,12 @@ pub async fn execute_import_file(
         return Err("错误策略无效".to_string());
     }
     let started = Instant::now();
-    let tabular = read_tabular(&path, &format, &options)?;
+    let tabular = tokio::task::spawn_blocking({
+        let options = options.clone();
+        move || read_tabular(&path, &format, &options)
+    })
+    .await
+    .map_err(|error| format!("读取导入文件任务失败: {error}"))??;
     let driver = driver_for(&app, &state, &connection_id).await?;
     let table_columns = driver.list_columns(&table).await?;
 

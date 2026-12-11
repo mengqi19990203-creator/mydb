@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **Redis Cluster / Sentinel**：Redis 连接新增拓扑选择「单机 / Cluster / Sentinel」。Cluster 模式填写种子节点（每行一个 `host:port`，支持 `redis://` / `rediss://` 前缀、用户名密码和 IPv6），后端通过 `CLUSTER SLOTS` 发现所有主节点，键扫描逐个主节点执行 `SCAN` 并合并结果，`DBSIZE` 汇总所有主节点，逻辑库固定为 `db0`；Sentinel 模式填写 Sentinel 节点列表和 Master 名称，自动发现当前 Master 后连接，仍可切换逻辑库。连接信息中 Cluster 的 `redis-cli` 自动带 `-c`，并附上节点 / Master 注释；两种拓扑都不支持 SSH 隧道，前端选择后隐藏 SSH 选项，后端保存与连接时也会拒绝，避免把多个节点错误地塞进单一本地转发。旧配置缺少 `redis_mode` 时按单机加载，`host` / `port` 与首个种子节点保持一致；`ConnectionConfig` 新增 `redis_mode` / `redis_nodes` / `redis_sentinel_master`。
+
+- **导出脱敏规则**：查询结果导出、表数据导出（当前页 / 选中行 / 全部匹配）与对象树导出的对话框新增按列脱敏，支持全部掩码、保留首尾、邮箱、手机号、身份证、银行卡、姓名和自定义正则；可搜索列名、实时预览掩码结果、随时停用。规则只改写导出文件，网格显示、数据库、复制与执行历史保持原始值；按连接 + 表（查询结果为连接级）保存在 `mydb.exportMasks.v1`，最多保留 200 个范围。前端直接生成的 CSV / JSON / Markdown / SQL / XLSX 在写文件前应用规则；「全部匹配」和对象导出的流式写入由 Rust 使用同一套语义掩码，无效自定义正则会拒绝导出而不是退回原文。
+
 ### 修复
 
 - **只读模式 SQLite PRAGMA 绕过**：只读分类器此前只检查 `PRAGMA` 后的第一个标识符，带 schema 限定或引号的写法（`PRAGMA main.wal_checkpoint`、`PRAGMA 'main'.'wal_checkpoint'`、`` PRAGMA `main`.`optimize` `` 等）会绕过 `wal_checkpoint` / `optimize` / `incremental_vacuum` 拦截。现在对无参数的 PRAGMA 重新扫描整条语句（保留引号内容、剥离注释），上述写法都会被拒绝；`PRAGMA main.table_info(t)` 等只读内省写法不受影响。补充正反回归用例。
@@ -42,6 +48,26 @@
 - **MySQL 全库导出的反斜杠转义可被导入端当成 SQL**：全库导出的文本值由服务端 `QUOTE()`（OceanBase 为客户端 `mysql_quote_literal`）生成反斜杠转义的字面量，文件头此前只写 `SET NAMES` / `SET FOREIGN_KEY_CHECKS`。若导入会话启用了 `NO_BACKSLASH_ESCAPES`，`\'` 会被读成「反斜杠 + 结束引号」；被攻破的源库只需返回一个以 `\'` 结尾再拼接语句的值，导出文件导入生产库时就会执行其中的 SQL。现在 MySQL 导出在文件头保存 `@@SQL_MODE` 并固定为 `NO_AUTO_VALUE_ON_ZERO`（与 mysqldump 一致，同时保留 0 自增值），文件尾恢复原模式；补充固定 / 恢复语句可被内置 SQL 文件执行器正确切分与执行的回归测试。
 - **MySQL 事件导出的调度元数据注入**：不支持 `SHOW CREATE EVENT` 的兼容服务器（OceanBase 等）会用 `information_schema.events` 拼装 `CREATE EVENT`，其中 `interval_value` / `interval_field` 未加引号直接拼进 `EVERY ...`。被攻破的源库返回 `1; DROP TABLE victim; --` 时，导出文件在目标库执行就会带上额外语句。现在数值必须是纯无符号整数、单位必须属于 MySQL 文档列出的间隔单位，异常值直接中止该事件的导出并记入失败清单，不会写出可执行内容；补充恶意数值 / 单位的单测。
 
+- **导出脱敏编辑器导致生产构建失败**：`ExportMaskEditor.vue` 开头缺少 `<script` 的 `<`，`vue-tsc` 未报错但 `npm run build` 解析 SFC 时把后续 TypeScript 泛型当成未闭合标签而失败。补回起始尖括号，`npm run build` 恢复正常。
+
+- **Redis Cluster / Sentinel 的服务器信息显示**：Cluster 客户端会把 `INFO` 改写成 Map，服务器信息面板按字符串解析时直接报「未返回 INFO」；现在 Cluster 连接改为直连第一个主节点读取 `INFO`，并按连接配置把「运行模式」显示为 cluster / sentinel、Cluster 状态标记为已启用。连接列表与标题栏的 Redis 摘要也会显示 `Cluster · host:port` / `Sentinel · host:port · master`；`commands/info.rs`、`App.vue`。
+
+- **Redis 键扫描达到上限时误显示「已全部加载」**：`SCAN` 的最后一批可能越过数量上限且游标已归零，前端只看 `cursor` 判断是否还有下一页，导致被截断时仍显示已全部加载；Cluster 一次性扫描所有主节点、返回 `cursor: 0` 时同样如此。现在结果同时携带 `truncated`，前端显示「已达到单次数量上限」并提示缩小 MATCH 或提高上限；`redis_client.rs`、`RedisWorkspace.vue`。
+
+- **表数据导出隐藏列时表头 / JSON 键 / SQL 列错位**：当前页与选中行导出会先把数据投影到可见列，但 CSV 表头、JSON 对象键和 SQL INSERT 列名仍使用全部列，隐藏列存在时列名与值数量 / 顺序不一致。现在统一使用投影后的可见列；`components/TableDataExportDialog.vue`。
+
+- **SQL 编辑器跨标签撤销串数据**：所有查询标签共用同一个 CodeMirror 视图，切换标签时只整体替换文档，而全量替换同样会写进撤销栈，切换后按 `Cmd+Z` 可能恢复成另一个标签的 SQL。现在按标签缓存 `EditorState`（最多 32 个，按最近使用淘汰），切走时保存文档、光标与撤销历史，切回时恢复并重新配置方言 / 补全；`SqlEditor.vue`。
+
+### 优化
+
+- **查询结果流式读取**：SQLite、MySQL、PostgreSQL 的查询执行从 `fetch_all` 后再按 `max_rows` 截断，改为逐行流式收集，只保留前 `max_rows` 行，其余结果继续排空以保证连接池状态干净。大结果集不再先把全部行读进内存再丢弃，内存峰值只与展示上限相关；`db/sqlite.rs`、`db/mysql.rs`、`db/postgres.rs`。
+- **执行历史异步落盘**：每条 SQL 不再同步「读取全量历史 + 插入 + 加密全量 + fsync」，改为内存缓冲 + 300ms 防抖后台写盘。历史面板直接从内存读取，刚执行的语句立即可见；清空 / 删除仍立即写盘；应用退出时在 `RunEvent::Exit` 同步补写，写入失败保留待写状态并在下次记录时重试；`history.rs`、`lib.rs`。
+- **连接与设置读取缓存**：`connections.json` 与 `settings.json` 增加按路径 + 修改时间 + 文件长度的进程内缓存，本进程保存后立即更新缓存，避免执行每条语句时反复读取和解析配置；文件被外部改动导致时间戳 / 长度变化时自动失效；`storage.rs`、`settings.rs`。
+- **结果网格渲染**：可见行内每个单元格的格式化文本、悬浮提示、格式警告、覆盖值、只读 / 冻结状态与冻结列偏移改为在 computed 中一次性预计算，模板不再对同一单元格重复调用 `effectiveCell` / `formatCellForColumn` / `formatWarningForColumn` / `cellTitle`（原先每格 3~4 次），滚动与编辑后的重绘开销明显降低；`components/ResultGrid.vue`。
+- **启动拆包**：`App.vue` 中只在需要时渲染的 `TableDataView`、`TableStructureView`、`ErDiagram`、`MongoWorkspace`、`RedisWorkspace` 以及 11 个带父级 `v-if` 的对话框改为 `defineAsyncComponent`；`QueryWorkspace` 新增 `visible` 门控，冷启动停在工作台时不再创建 CodeMirror 编辑器，首次进入查询视图后才加载，之后保持挂载以保留撤销历史。主包从 1,941.72 kB（gzip 608.47 kB）降至 957.90 kB（gzip 291.39 kB），编辑器与 CodeMirror / SQL 解析依赖拆成按需 chunk；`App.vue`、`components/QueryWorkspace.vue`。
+- **树级导入批量提交**：对象树 CSV / JSON 导入从逐行 `insert_row` 改为每 500 行一个事务（`apply_table_changes`），失败只回滚当前批次、之前批次保留，错误信息带出记录范围；JSON 文件读取与解析移到 `spawn_blocking`，导入向导读取 CSV / JSON / XLSX 也移出异步运行时，避免大文件阻塞其他命令；`commands/data.rs`、`commands/import_wizard.rs`。
+- **对象导出 SQL 批量 INSERT**：对象右键导出的 SQL 从每行一条 `INSERT` 改为最多 500 行 / 1 MB 一批的多行 `INSERT`，与数据库级导出保持一致，减少大表导出脚本的重复语句；`commands/data.rs`。
+
 ### 内部
 
 - `db::sql_guard` 的 `strip_sql` 增加引号保留策略（`Quoted::Drop / Identifiers / All`），PRAGMA 分析改用保留全部引号内容的重扫描；补充 schema 限定、引号与 MariaDB 可执行注释的单元测试。
@@ -56,6 +82,13 @@
 - PostgreSQL `cast_for` 改为只对通过 `is_safe_sql_fragment` 的 `data_type` 生成 `::<类型>`，不安全或找不到字段时返回空串；新增参数转换单测。
 - 全库导出的 MySQL 文件头 / 文件尾改为引用 `MYSQL_DUMP_SQL_MODE_PIN` / `MYSQL_DUMP_SQL_MODE_RESTORE` 常量，固定与恢复 `sql_mode`；新增回归测试验证两条语句能被 `split_sql_script` 正确切分。
 - 新增 `db::mysql::mysql_event_schedule_interval` 与 `MYSQL_EVENT_INTERVAL_FIELDS`，把 `ON SCHEDULE EVERY` 的数值与单位校验从 `mysql_event_ddl` 中抽出；补充合法 / 恶意数值与单位的单测。
+
+- **Redis 拓扑抽象**：`redis_client.rs` 用 `RedisConnection::{Single, Cluster}` 统一实现 `ConnectionLike`，所有键操作、命令控制台与键详情无需区分底层连接；Cluster 的 `INFO` 返回 Map，`cluster_enabled` 走 `CLUSTER INFO` 兜底；`Cargo.toml` 的 redis 依赖启用 `cluster-async` 与 `sentinel` feature。新增 `normalize_mode`、`parse_nodes`、`parse_cluster_slots` 单测（节点列表去重、userinfo / IPv6、端口校验、主节点去重）。
+
+- **导出脱敏实现**：新增 `src/lib/export-mask.ts`（规则校验、掩码、行级应用、按范围持久化）与 `components/ExportMaskEditor.vue`，接入 `ResultExportDialog` / `TableDataExportDialog` / `ExportDialog` / `ObjectCategoryGroups`；`api.ts` 的 `exportTableRows` / `exportObject` 增加 `maskRules` 参数。Rust 新增 `export_mask.rs`（与前端语义一致的规则编译与行级掩码、无效正则报错）并接入 `commands/export.rs` 与 `commands/data.rs::export_stream`，`Cargo.toml` 新增 `regex = "1"`；补充 7 个 Rust 单测与 11 个前端用例（含 `maskRuleIssue`）。
+- **持续集成**：新增 `.github/workflows/ci.yml`，在 `macos-latest` 上对 push `main` 与 Pull Request 运行 `npm ci`、`npm run check`、`npm run test`、`cargo test`、`npm run build`；Actions 固定现有 commit SHA，权限仅 `contents: read`。
+- **前端单元测试**：引入 Vitest 5.1.2，新增 `npm run test` / `test:watch`；首批 13 个用例覆盖 `sql-statements`（语句切分、注释 / 美元引号、光标所在语句）、`csv-safety`（公式注入防护）与 `dangerous-sql`（缺 WHERE / DROP / TRUNCATE / DROP COLUMN 识别）。
+- **第一批性能改造实现说明**：`history` 抽出 `HistoryBuffer` / `HistoryState`，后台 flush 线程用 `flush_scheduled` 合并写入，`record_at` / `load_scrubbed` 等文件路径辅助仅保留给测试；`storage` / `settings` 的缓存结构各自持有 `Mutex<Option<...>>`，设置缓存 `load` 与测试用 `load_at` 分离；`ResultGrid` 新增 `GridCellModel` / `GridRowModel`，并移除模板中不再使用的 `hasOverride` / `formatWarningForColumn` / `cellTitle` / `isNull` 辅助函数。`cargo test`（265 项）与 `npm run check` 均通过。
 
 ## [0.16.0] - 2026-12-09
 

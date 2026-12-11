@@ -1,15 +1,30 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import * as api from "../lib/api";
 import type { ExportFormat } from "../lib/api";
+import ExportMaskEditor from "./ExportMaskEditor.vue";
+import {
+  loadExportMask,
+  loadStoredExportMask,
+  maskRuleIssue,
+  saveExportMask,
+  type ExportMaskRule,
+} from "../lib/export-mask";
 
 const props = defineProps<{
   open: boolean;
   kind: string;
   name: string;
+  connectionId?: string | null;
 }>();
 
 const emit = defineEmits<{
-  confirm: [format: ExportFormat, limit: number | null, withHeader: boolean];
+  confirm: [
+    format: ExportFormat,
+    limit: number | null,
+    withHeader: boolean,
+    maskRules: ExportMaskRule[],
+  ];
   cancel: [];
 }>();
 
@@ -18,6 +33,11 @@ const scope = ref<"all" | "custom">("all");
 const customLimit = ref(1000);
 const withHeader = ref(true);
 const error = ref("");
+const columns = ref<string[]>([]);
+const maskRules = ref<ExportMaskRule[]>([]);
+const maskEnabled = ref(false);
+const maskLoadFailed = ref(false);
+let maskLoadToken = 0;
 
 const isDdl = computed(() => format.value === "ddl");
 const kindLabel = computed(() => (props.kind === "view" ? "视图" : "表"));
@@ -31,18 +51,58 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
-function submit() {
-  if (isDdl.value || scope.value === "all") {
-    emit("confirm", format.value, null, withHeader.value);
+async function loadMask() {
+  const token = ++maskLoadToken;
+  const connectionId = props.connectionId;
+  columns.value = [];
+  maskLoadFailed.value = false;
+  const stored = connectionId
+    ? loadStoredExportMask(connectionId, props.name)
+    : { enabled: false, rules: [] };
+  maskRules.value = stored.rules;
+  maskEnabled.value = stored.enabled;
+  if (!connectionId) return;
+  let names: string[];
+  try {
+    const info = await api.listColumns(connectionId, props.name);
+    names = info.map((column) => column.name);
+  } catch {
+    if (token === maskLoadToken && props.open) maskLoadFailed.value = true;
     return;
   }
-  const value = Math.floor(Number(customLimit.value));
-  if (!Number.isFinite(value) || value < 1) {
-    error.value = "行数必须大于 0";
-    return;
+  if (token !== maskLoadToken || !props.open) return;
+  columns.value = names;
+  const state = loadExportMask(connectionId, props.name, names);
+  maskRules.value = state.rules;
+  maskEnabled.value = state.enabled;
+}
+
+function submit() {
+  let limit: number | null = null;
+  if (!isDdl.value && scope.value === "custom") {
+    const value = Math.floor(Number(customLimit.value));
+    if (!Number.isFinite(value) || value < 1) {
+      error.value = "行数必须大于 0";
+      return;
+    }
+    limit = value;
   }
   error.value = "";
-  emit("confirm", format.value, value, withHeader.value);
+  if (maskEnabled.value && !isDdl.value) {
+    const issue = maskRuleIssue(columns.value, maskRules.value);
+    if (issue) {
+      error.value = issue;
+      return;
+    }
+  }
+  if (props.connectionId && !isDdl.value && columns.value.length) {
+    saveExportMask(props.connectionId, props.name, columns.value, {
+      enabled: maskEnabled.value,
+      rules: maskRules.value,
+    });
+  }
+  const rules = isDdl.value || !maskEnabled.value ? [] : maskRules.value;
+  emit("confirm", format.value, limit, withHeader.value, rules);
 }
 
 watch(
@@ -54,8 +114,10 @@ watch(
       customLimit.value = 1000;
       withHeader.value = true;
       error.value = "";
+      void loadMask();
       document.addEventListener("keydown", onKeydown, true);
     } else {
+      maskLoadToken += 1;
       document.removeEventListener("keydown", onKeydown, true);
     }
   },
@@ -118,6 +180,19 @@ onBeforeUnmount(() => {
           <span>包含表头行</span>
         </label>
       </div>
+
+      <ExportMaskEditor
+        v-if="!isDdl && columns.length"
+        v-model:rules="maskRules"
+        v-model:enabled="maskEnabled"
+        :columns="columns"
+      />
+      <p
+        v-if="!isDdl && maskLoadFailed && maskEnabled"
+        class="export-mask-hint"
+      >
+        已保存的脱敏规则仍会应用到导出文件，但读取列失败，暂时无法编辑规则。
+      </p>
 
       <p v-if="error" class="message error">{{ error }}</p>
 

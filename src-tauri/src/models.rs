@@ -54,6 +54,15 @@ pub struct ConnectionConfig {
     /// Masked MongoDB URI for display. Never contains a password.
     #[serde(default)]
     pub mongo_uri: String,
+    /// Redis topology: empty / `standalone`, `cluster` or `sentinel`.
+    #[serde(default)]
+    pub redis_mode: String,
+    /// Redis Cluster seed nodes or Sentinel nodes, one `host:port` per line.
+    #[serde(default)]
+    pub redis_nodes: String,
+    /// Sentinel master name (only used when `redis_mode = "sentinel"`).
+    #[serde(default)]
+    pub redis_sentinel_master: String,
     pub ssl_mode: String,
     #[serde(default)]
     pub ssl_ca_path: String,
@@ -119,6 +128,9 @@ impl Default for ConnectionConfig {
             mongo_auth_source: String::new(),
             mongo_uri_mode: false,
             mongo_uri: String::new(),
+            redis_mode: String::new(),
+            redis_nodes: String::new(),
+            redis_sentinel_master: String::new(),
             ssl_mode: default_ssl_mode(),
             ssl_ca_path: String::new(),
             ssl_client_cert_path: String::new(),

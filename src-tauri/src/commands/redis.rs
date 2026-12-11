@@ -1,9 +1,9 @@
 use super::{AppState, connection_read_only};
 use crate::redis_client::{
-    self, RedisCommandResult, RedisDatabases, RedisKeyDetail, RedisScanResult, RedisSlowlogEntry,
+    self, RedisCommandResult, RedisConnection, RedisDatabases, RedisKeyDetail, RedisMode,
+    RedisScanResult, RedisSlowlogEntry,
 };
 use crate::storage;
-use ::redis::aio::MultiplexedConnection;
 use tauri::{AppHandle, State};
 
 const READ_COMMANDS: &[&str] = &[
@@ -85,7 +85,7 @@ pub(crate) async fn redis_connection(
     app: &AppHandle,
     state: &AppState,
     connection_id: &str,
-) -> Result<MultiplexedConnection, String> {
+) -> Result<RedisConnection, String> {
     {
         let clients = state.redis_clients.lock().await;
         if let Some(connection) = clients.get(connection_id) {
@@ -104,7 +104,28 @@ pub(crate) async fn redis_connection(
     }
 
     let password = super::password_for(state, config, "db").await?;
-    let (host, port, tunnel) = super::connection_target(state, config, None, None).await?;
+    let mode = redis_client::connection_mode(config)?;
+    let mut connection = if mode == RedisMode::Standalone {
+        // SSH tunnels expose a single local endpoint, which only fits a
+        // standalone server; cluster / sentinel connect to their seed list.
+        let (host, port, tunnel) =
+            super::connection_target(state, config, None, None).await?;
+        let connection =
+            redis_client::open(config, password.as_deref(), Some((&host, port))).await?;
+        if let Some(tunnel) = tunnel {
+            state
+                .redis_tunnels
+                .lock()
+                .await
+                .insert(connection_id.to_string(), tunnel);
+        }
+        connection
+    } else {
+        if config.ssh_enabled {
+            return Err("Redis Cluster / Sentinel 不支持 SSH 隧道，请直连节点".to_string());
+        }
+        redis_client::open(config, password.as_deref(), None).await?
+    };
     let desired = match state
         .redis_databases
         .lock()
@@ -115,15 +136,7 @@ pub(crate) async fn redis_connection(
         Some(database) => database,
         None => redis_client::database_index(config)?,
     };
-    let mut connection = redis_client::connect(config, &host, port, password.as_deref()).await?;
     let database = redis_client::ensure_database(&mut connection, desired).await?;
-    if let Some(tunnel) = tunnel {
-        state
-            .redis_tunnels
-            .lock()
-            .await
-            .insert(connection_id.to_string(), tunnel);
-    }
     state
         .redis_clients
         .lock()

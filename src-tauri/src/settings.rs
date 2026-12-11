@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tauri::{AppHandle, Manager};
 
 pub const DEFAULT_HISTORY_RETENTION_LIMIT: usize = 1000;
@@ -36,12 +38,48 @@ pub fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("settings.json"))
 }
 
-/// Missing, empty, corrupt, or out-of-range settings fall back to defaults
-/// instead of blocking startup.
+struct SettingsCache {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    settings: AppSettings,
+}
+
+fn settings_cache() -> &'static Mutex<Option<SettingsCache>> {
+    static CACHE: OnceLock<Mutex<Option<SettingsCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// `retention_limit` is read for every executed statement, so cache the
+/// parsed settings file and refresh it only when its stamp changes.
 pub fn load(app: &AppHandle) -> AppSettings {
-    settings_path(app)
-        .map(|path| load_at(&path))
-        .unwrap_or_default()
+    let Ok(path) = settings_path(app) else {
+        return AppSettings::default();
+    };
+    let stamp = fs::metadata(&path)
+        .ok()
+        .map(|metadata| (metadata.modified().ok(), metadata.len()));
+
+    if let Some((modified, len)) = stamp {
+        if let Ok(cache) = settings_cache().lock() {
+            if let Some(cached) = cache.as_ref() {
+                if cached.path == path && cached.modified == modified && cached.len == len {
+                    return cached.settings.clone();
+                }
+            }
+        }
+    }
+
+    let settings = load_at(&path);
+    if let Ok(mut cache) = settings_cache().lock() {
+        *cache = stamp.map(|(modified, len)| SettingsCache {
+            path,
+            modified,
+            len,
+            settings: settings.clone(),
+        });
+    }
+    settings
 }
 
 pub fn load_at(path: &Path) -> AppSettings {
@@ -62,7 +100,16 @@ pub fn load_at(path: &Path) -> AppSettings {
 pub fn save_at(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("序列化设置失败: {error}"))?;
-    write_json_atomic(path, &raw, "设置")
+    write_json_atomic(path, &raw, "设置")?;
+    if let Ok(mut cache) = settings_cache().lock() {
+        *cache = fs::metadata(path).ok().map(|metadata| SettingsCache {
+            path: path.to_path_buf(),
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            settings: settings.clone(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn write_json_atomic(path: &Path, raw: &str, label: &str) -> Result<(), String> {

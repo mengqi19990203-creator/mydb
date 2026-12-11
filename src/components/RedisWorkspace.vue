@@ -180,7 +180,9 @@ async function scan(reset = true) {
     keys.value = reset ? result.keys : [...keys.value, ...result.keys];
     scanned.value = reset ? result.scanned : scanned.value + result.scanned;
     cursor.value = result.cursor;
-    truncated.value = result.cursor !== 0;
+    // Cluster scans cannot resume across primaries, so they return cursor 0
+    // together with truncated = true when the limit is reached.
+    truncated.value = result.cursor !== 0 || result.truncated;
     if (
       selectedKey.value &&
       !keys.value.some((entry) => entry.key === selectedKey.value)
@@ -916,6 +918,9 @@ onBeforeUnmount(() => {
         >
           {{ loadingMore ? "加载中…" : "加载更多" }}
         </button>
+        <span v-else-if="truncated" class="hint">
+          已达到单次数量上限，仅显示前 {{ keys.length }} 个键；请缩小 MATCH 模式或提高上限后重新扫描
+        </span>
         <span v-else-if="keys.length" class="hint">已全部加载</span>
         <span class="hint">
           连接：{{ connectionName }} · {{ databaseLabel }}
