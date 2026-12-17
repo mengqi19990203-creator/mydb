@@ -70,6 +70,7 @@
 
 ### 内部
 
+- **README 重写**：把原先近 340 行的逐项功能清单和发布签名维护细节压缩成工具定位、主要功能、下载与本地构建说明，减少重复描述，只保留用户真正需要的信息。
 - `db::sql_guard` 的 `strip_sql` 增加引号保留策略（`Quoted::Drop / Identifiers / All`），PRAGMA 分析改用保留全部引号内容的重扫描；补充 schema 限定、引号与 MariaDB 可执行注释的单元测试。
 - 新增 `db::is_safe_sql_fragment` 与 `SqlFragmentDialect`，作为结构同步、SQLite 字段重建与前端 `alter.ts` 共用的片段校验规则；新增 `db::postgres_string_literal`，统一生成不受 `standard_conforming_strings` 影响的 `E'...'` 字面量；新增 `commands::comment_text` / `comment_line`，统一折叠生成注释中的换行。相关调用点改为复用这些 helper，并补充各模块单测。
 - `src-tauri/Cargo.toml` / `Cargo.lock` 新增 `zip = 9.8.2`（`default-features = false`）直接依赖，仅用于 XLSX 解压前检查中央目录；与 calamine 已使用的版本一致，不引入重复实现。
